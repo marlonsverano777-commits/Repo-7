@@ -15,7 +15,9 @@ import {
   getMapTerrainHeight,
   getObstacleSupportY,
 } from '../shared/gameData.ts';
+import { resolveSkinVfxPalette } from '../shared/skinVfxPalettes.ts';
 import {
+  DEFAULT_POSE,
   FighterRig,
   computeActorPose,
   createArticulatedFighter,
@@ -23,7 +25,14 @@ import {
   poseFighter,
   triggerFighterHitFlash,
 } from '../game/fighterBuilder.ts';
+import {
+  PodiumShowcaseManager,
+  type PodiumSlotAssignment,
+  computePodiumFighterPose,
+  computePodiumStandings,
+} from '../game/podiumScene.ts';
 import { BuiltMapScene, buildArenaMap, detectSoftwareWebGL } from '../game/mapBuilder.ts';
+import { MAP_VISUAL_PROFILES } from '../game/mapThemes.ts';
 import {
   advanceActionTimer,
   applyHorizontalCameraDrag,
@@ -45,8 +54,9 @@ import { AimPreviewState, VFXManager } from '../game/vfxManager.ts';
 import { soundEngine } from '../game/soundEngine.ts';
 import { AWAKENING_CONFIG } from '../shared/awakeningConfig.ts';
 import {
+  type QualityPreset,
   computeAdaptiveInterpDelayMs,
-  detectQualityTier,
+  resolveEffectiveQualityTier,
   resolveRenderProfile,
   stepAdaptivePixelRatio,
 } from '../game/perfConfig.ts';
@@ -118,6 +128,8 @@ interface ArenaViewportProps {
   mapId: MapId;
   roomPhase?: RoomState['phase'];
   roomCountdown?: number;
+  roomWinnerId?: string | null;
+  roomRoundWinnerId?: string | null;
   playerId: string;
   targetId: string | null;
   lockOnEnabled?: boolean;
@@ -139,6 +151,7 @@ interface ArenaViewportProps {
   onScreenTint?: (tint: ScreenTintInfo) => void;
   onOrbIndicators?: (indicators: OrbScreenIndicator[]) => void;
   isLocalMatch?: boolean;
+  qualityPreset?: QualityPreset;
   onPerfStats?: (stats: { fps: number; frameTimeMs: number; drawCalls: number }) => void;
 }
 
@@ -153,6 +166,8 @@ export const ArenaViewport: React.FC<ArenaViewportProps> = React.memo(({
   mapId,
   roomPhase = 'combat',
   roomCountdown = 0,
+  roomWinnerId = null,
+  roomRoundWinnerId = null,
   playerId,
   targetId,
   lockOnEnabled = true,
@@ -171,6 +186,7 @@ export const ArenaViewport: React.FC<ArenaViewportProps> = React.memo(({
   onCancelAim,
   onSpawnDamagePopup,
   onHitFlash,
+  qualityPreset = 'auto',
   onScreenTint,
   onOrbIndicators,
   isLocalMatch = false,
@@ -183,6 +199,8 @@ export const ArenaViewport: React.FC<ArenaViewportProps> = React.memo(({
   const snapshotBufferRef = useRef<ArenaSnapshot[]>([]);
   const roomPhaseRef = useRef<RoomState['phase']>(roomPhase);
   const roomCountdownRef = useRef<number>(roomCountdown);
+  const roomWinnerIdRef = useRef<string | null>(roomWinnerId);
+  const roomRoundWinnerIdRef = useRef<string | null>(roomRoundWinnerId);
   const targetIdRef = useRef<string | null>(targetId);
   const lockOnEnabledRef = useRef<boolean>(lockOnEnabled);
   const playerIdRef = useRef<string>(playerId);
@@ -211,6 +229,8 @@ export const ArenaViewport: React.FC<ArenaViewportProps> = React.memo(({
 
   roomPhaseRef.current = roomPhase;
   roomCountdownRef.current = roomCountdown;
+  roomWinnerIdRef.current = roomWinnerId;
+  roomRoundWinnerIdRef.current = roomRoundWinnerId;
   aimPreviewPropRef.current = aimPreviewRef;
   cursorWorldPropRef.current = cursorWorldRef;
   onCanvasAttackRef.current = onCanvasAttack;
@@ -647,6 +667,40 @@ export const ArenaViewport: React.FC<ArenaViewportProps> = React.memo(({
       } else if (ev.kind === 'meteorFist') {
         soundEngine.play('heavy');
         shakeRef.current = Math.max(shakeRef.current, 0.54);
+      } else if (ev.kind === 'gunShot') {
+        soundEngine.play('gunshot');
+        shakeRef.current = Math.max(shakeRef.current, 0.18);
+      } else if (ev.kind === 'sniperShot') {
+        soundEngine.play('railgunShot');
+        shakeRef.current = Math.max(shakeRef.current, 0.62);
+      } else if (ev.kind === 'chestOpen') {
+        soundEngine.play('orbPickupChime');
+        shakeRef.current = Math.max(shakeRef.current, 0.34);
+        if (ev.targetId === playerIdRef.current) {
+          onScreenTintRef.current?.({
+            id: `${ev.id}-chest-open`,
+            kind: 'solar-white-gold',
+            durationMs: 340,
+          });
+        }
+      } else if (ev.kind === 'bombExplode') {
+        soundEngine.play('heavy');
+        soundEngine.play('shockwave');
+        shakeRef.current = Math.max(shakeRef.current, 0.78);
+      } else if (ev.kind === 'flashbang') {
+        soundEngine.play('silence');
+        shakeRef.current = Math.max(shakeRef.current, 0.45);
+      } else if (ev.kind === 'smokeDetonate') {
+        soundEngine.play('whoosh');
+        shakeRef.current = Math.max(shakeRef.current, 0.22);
+      } else if (ev.kind === 'supplyDropWave') {
+        soundEngine.play('fightHorn');
+        shakeRef.current = Math.max(shakeRef.current, 0.36);
+        onScreenTintRef.current?.({
+          id: `${ev.id}-supply-wave`,
+          kind: 'solar-white-gold',
+          durationMs: 360,
+        });
       } else if (ev.kind === 'domainStart' || ev.kind === 'domainClashWin') {
         soundEngine.play('domainExpand');
         shakeRef.current = Math.max(shakeRef.current, 0.84);
@@ -669,6 +723,8 @@ export const ArenaViewport: React.FC<ArenaViewportProps> = React.memo(({
         });
       } else if (ev.kind === 'kothCapture') {
         soundEngine.play('pickup');
+      } else if (ev.kind === 'emoteStart' && ev.emoteId) {
+        soundEngine.playEmoteSfx(ev.emoteId);
       } else if (ev.kind === 'ko') {
         soundEngine.play('ko');
         shakeRef.current = Math.max(shakeRef.current, 0.8);
@@ -777,7 +833,7 @@ export const ArenaViewport: React.FC<ArenaViewportProps> = React.memo(({
       typeof window !== 'undefined' &&
       (window.matchMedia?.('(pointer: coarse)').matches || navigator.maxTouchPoints > 0);
     const navWithMem = navigator as Navigator & { deviceMemory?: number };
-    const qualityTier = detectQualityTier({
+    const qualityTier = resolveEffectiveQualityTier(qualityPreset, {
       isSoftwareGl,
       viewportWidth: container.clientWidth || window.innerWidth,
       viewportHeight: container.clientHeight || window.innerHeight,
@@ -815,38 +871,34 @@ export const ArenaViewport: React.FC<ArenaViewportProps> = React.memo(({
     cameraRef.current = camera;
 
     const pmrem = new THREE.PMREMGenerator(renderer);
-    const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    const roomEnv = new RoomEnvironment();
+    const envTex = pmrem.fromScene(roomEnv, 0.04).texture;
+    roomEnv.dispose();
     scene.environment = envTex;
     pmrem.dispose();
 
+    const visualProfile = MAP_VISUAL_PROFILES[mapId];
+
     const hemiLight = new THREE.HemisphereLight(
-      mapId === 'shibuya'
-        ? 0xf8fafc
-        : mapId === 'meadow'
-        ? 0xfef3c7
-        : mapId === 'grassfield'
-        ? 0xe0f2fe
-        : mapId === 'maze'
-        ? 0xbae6fd
-        : mapId === 'temple'
-        ? 0xfdba74
-        : 0xc084fc,
-      mapId === 'shibuya'
-        ? 0x64748b
-        : mapId === 'grassfield'
-        ? 0x14532d
-        : 0x1e293b,
-      mapId === 'shibuya' ? 1.05 : mapId === 'grassfield' ? 1.0 : mapId === 'maze' ? 0.95 : 0.85
+      visualProfile.hemiSkyHex,
+      visualProfile.hemiGroundHex,
+      visualProfile.hemiIntensity
     );
     scene.add(hemiLight);
 
-    const sunLight = new THREE.DirectionalLight(0xfff1d6, 1.38);
-    sunLight.position.set(28, 46, 24);
+    const sunLight = new THREE.DirectionalLight(
+      visualProfile.keyLightHex,
+      visualProfile.keyLightIntensity
+    );
+    sunLight.position.set(...visualProfile.keyLightPos);
     sunLight.castShadow = false;
     scene.add(sunLight);
 
-    const rimLight = new THREE.DirectionalLight(0x7dd3fc, 0.45);
-    rimLight.position.set(-18, 12, -20);
+    const rimLight = new THREE.DirectionalLight(
+      visualProfile.rimLightHex,
+      visualProfile.rimLightIntensity
+    );
+    rimLight.position.set(...visualProfile.rimLightPos);
     scene.add(rimLight);
 
     const maxAniso = Math.min(
@@ -872,9 +924,13 @@ export const ArenaViewport: React.FC<ArenaViewportProps> = React.memo(({
     const localActionTimers = new Map<string, { serverTimer: number; localTimer: number }>();
     const footstepTimersMap = new Map<string, number>();
     const statusParticleTimersMap = new Map<string, number>();
+    const emoteParticleTimersMap = new Map<string, number>();
     let lastOrbEmitMs = 0;
     let hadOrbIndicators = false;
     let cutsceneFilterActive = false;
+    let podiumManager: PodiumShowcaseManager | null = null;
+    let victoryStartElapsed = -1;
+    let roundCelebrationSparkTimer = 0;
 
     const lockRingGeom = new THREE.RingGeometry(0.95, 1.15, 28);
     const lockRingMat = new THREE.MeshBasicMaterial({
@@ -1031,8 +1087,8 @@ export const ArenaViewport: React.FC<ArenaViewportProps> = React.memo(({
 
     const mapSpec = MAP_BY_ID[mapId];
     const arenaRadius = mapSpec.arenaRadius;
-    const baseSkyColor = new THREE.Color(mapSpec.skyHex);
-    const baseFogColor = new THREE.Color(mapSpec.fogHex);
+    const baseSkyColor = new THREE.Color(visualProfile.skyHorizonHex);
+    const baseFogColor = new THREE.Color(visualProfile.fogHex);
     const stormSkyColor = new THREE.Color(0x0b2229);
     const stormFogColor = new THREE.Color(0x0f2f38);
 
@@ -1102,6 +1158,7 @@ export const ArenaViewport: React.FC<ArenaViewportProps> = React.memo(({
         const rampIn = rem > 1.2 ? (1.5 - rem) / 0.3 : 1;
         const rampOut = rem < 0.45 ? rem / 0.45 : 1;
         const stormAmt = Math.max(0, Math.min(1, Math.min(rampIn, rampOut)));
+        builtMap.setStormAmount(stormAmt);
         if (scene.background instanceof THREE.Color) {
           scene.background.copy(baseSkyColor).lerp(stormSkyColor, stormAmt * 0.86);
         }
@@ -1109,6 +1166,7 @@ export const ArenaViewport: React.FC<ArenaViewportProps> = React.memo(({
           scene.fog.color.copy(baseFogColor).lerp(stormFogColor, stormAmt * 0.86);
         }
       } else {
+        builtMap.setStormAmount(0);
         if (scene.background instanceof THREE.Color && !scene.background.equals(baseSkyColor)) {
           scene.background.copy(baseSkyColor);
         }
@@ -1161,6 +1219,8 @@ export const ArenaViewport: React.FC<ArenaViewportProps> = React.memo(({
         vfx.syncProjectiles(latestSnap.projectiles, mapId, dt);
         vfx.syncPickups(latestSnap.pickups, mapId, elapsed);
         vfx.syncItemDrops(latestSnap.itemDrops, mapId, elapsed);
+        vfx.syncSupplyChests(latestSnap.supplyChests, mapId, elapsed);
+        vfx.syncGunDrops(latestSnap.gunDrops, mapId, elapsed);
         vfx.syncTempleNpc(latestSnap.templeNpc, mapId, elapsed);
         vfx.syncAwakeningOrbs(latestSnap.awakeningOrbs ?? [], mapId, elapsed);
         vfx.syncBattleEvent(latestSnap.battleEvent, mapId, elapsed);
@@ -1720,13 +1780,42 @@ export const ArenaViewport: React.FC<ArenaViewportProps> = React.memo(({
           sm.insideBuildingId = aLatest.insideBuildingId ?? null;
           sm.jmDashActive = Boolean(aLatest.jmDashActive);
           sm.primeDomainBuff = Boolean(aLatest.primeDomainBuff);
+          const localPredInterrupt =
+            localPredictedActive &&
+            (!pred.grounded ||
+              Math.hypot(pred.vx, pred.vz) > 0.65 ||
+              localControlRef.current.blockHeld ||
+              Math.abs(localControlRef.current.moveX) > 0.05 ||
+              Math.abs(localControlRef.current.moveZ) > 0.05);
+          sm.activeEmote = localPredInterrupt ? null : (aLatest.activeEmote ?? null);
+          sm.activeEmoteStartMs = aLatest.activeEmoteStartMs ?? 0;
 
           const worldBaseY = getMapTerrainHeight(mapId, sm.x, sm.z);
           vfx.setActorPosition(sm.playerId, sm.x, worldBaseY + sm.y, sm.z);
 
+          if (sm.activeEmote && !sm.isKO && !sm.isStunned && !sm.channelKind) {
+            const nextEmoteParticle = (emoteParticleTimersMap.get(sm.playerId) ?? 0) - dt;
+            if (nextEmoteParticle <= 0) {
+              emoteParticleTimersMap.set(sm.playerId, 0.18);
+              vfx.emitEmoteLoopParticles(
+                sm.x,
+                worldBaseY + sm.y,
+                sm.z,
+                sm.activeEmote,
+                Math.sin(sm.rotY),
+                Math.cos(sm.rotY)
+              );
+            } else {
+              emoteParticleTimersMap.set(sm.playerId, nextEmoteParticle);
+            }
+          } else {
+            emoteParticleTimersMap.delete(sm.playerId);
+          }
+
           // Awakened Footstep VFX + Continuous Status-Change Particles + Ascended Awakened Aura
           if (sm.awakened && !sm.isKO) {
-            const auraHex = AWAKENING_CONFIG.AWAKENED_KITS[sm.fighterId]?.auraPrimaryHex ?? 0x38bdf8;
+            const auraPal = resolveSkinVfxPalette(sm.fighterId, sm.skinId);
+            const auraHex = auraPal.additiveHex;
             const nextStatus = (statusParticleTimersMap.get(sm.playerId) ?? 0) - dt;
             if (nextStatus <= 0) {
               statusParticleTimersMap.set(sm.playerId, renderProfile.statusParticleIntervalSec);
@@ -1742,7 +1831,7 @@ export const ArenaViewport: React.FC<ArenaViewportProps> = React.memo(({
               const nextStep = (footstepTimersMap.get(sm.playerId) ?? 0) - dt;
               if (nextStep <= 0) {
                 footstepTimersMap.set(sm.playerId, AWAKENING_CONFIG.FOOTSTEP_INTERVAL_SEC);
-                vfx.spawnPuffs(sm.x, worldBaseY + sm.y + 0.08, sm.z, auraHex, 2, 0.35, 0.65, 0.18, 0.55, 0.32, 0.42);
+                vfx.spawnPuffs(sm.x, worldBaseY + sm.y + 0.08, sm.z, auraPal.smokeHex, 2, 0.35, 0.65, 0.18, 0.55, 0.32, 0.42);
                 vfx.spawnSparks(sm.x, worldBaseY + sm.y + 0.12, sm.z, auraHex, 2, 0.45, 4, 0.22);
               } else {
                 footstepTimersMap.set(sm.playerId, nextStep);
@@ -1767,13 +1856,86 @@ export const ArenaViewport: React.FC<ArenaViewportProps> = React.memo(({
                 z: pred.initialized ? pred.z : myLatest.z,
               }
             : undefined;
-          const isVisibleToViewer = shouldViewerSeeActor(aLatest, viewerForStealth, latestSnap.gameMode);
-          rig.root.visible = isVisibleToViewer;
-          const pose = computeActorPose(sm, rig, elapsed, latestSnap.matchTime);
-          if (isVisibleToViewer && sm.stealthed && !sm.isKO) {
-            pose.bodyOpacity = Math.min(pose.bodyOpacity, 0.42);
+          const isVictoryStage = roomPhaseRef.current === 'victory';
+          const isRoundCelebration =
+            roomPhaseRef.current === 'roundEnd' &&
+            Boolean(roomRoundWinnerIdRef.current) &&
+            sm.playerId === roomRoundWinnerIdRef.current;
+
+          if (!isVictoryStage) {
+            const isVisibleToViewer = shouldViewerSeeActor(aLatest, viewerForStealth, latestSnap.gameMode);
+            rig.root.visible = isVisibleToViewer;
+            const pose = computeActorPose(sm, rig, elapsed, latestSnap.matchTime);
+            if (isRoundCelebration) {
+              const pump = Math.sin(elapsed * 7.5) * 0.25;
+              const hop = Math.max(0, Math.sin(elapsed * 5.2)) * 0.26;
+              pose.y = sm.y + hop;
+              pose.armLAngle = [-2.35 + pump, 0.15, -0.35];
+              pose.elbowL = -0.45;
+              pose.armRAngle = [-2.55 - pump, -0.15, 0.4];
+              pose.elbowR = -0.35;
+              pose.eyeState = 'laugh';
+              pose.auraOpacity = 0.9;
+            }
+            if (isVisibleToViewer && sm.stealthed && !sm.isKO) {
+              pose.bodyOpacity = Math.min(pose.bodyOpacity, 0.42);
+            }
+            poseFighter(rig, pose, mapId, elapsed);
           }
-          poseFighter(rig, pose, mapId, elapsed);
+        }
+
+        // Full 3D Arena Victory Podium Choreography (1st / 2nd / 3rd / Tie Brawl / Last-Place Food Pelting)
+        let victoryStandings: Map<string, PodiumSlotAssignment> | null = null;
+        if (roomPhaseRef.current === 'victory') {
+          if (!podiumManager) {
+            podiumManager = new PodiumShowcaseManager(scene, mapId);
+            victoryStartElapsed = elapsed;
+          }
+          victoryStandings = computePodiumStandings(
+            latestSnap.actors,
+            roomWinnerIdRef.current ?? null
+          );
+          podiumManager.update(rawDt, elapsed, victoryStandings, vfx);
+          for (const [aid, slot] of victoryStandings.entries()) {
+            const rig = actorRigs.get(aid);
+            if (!rig) continue;
+            rig.root.visible = true;
+            const pOverrides = computePodiumFighterPose(slot, elapsed, podiumManager.lastPeltedAt);
+            const fullPose = { ...DEFAULT_POSE, ...pOverrides };
+            poseFighter(rig, fullPose, mapId, elapsed);
+          }
+          for (const [aid, rig] of actorRigs.entries()) {
+            if (!victoryStandings.has(aid)) {
+              rig.root.visible = false;
+            }
+          }
+        } else if (podiumManager) {
+          podiumManager.dispose();
+          podiumManager = null;
+          victoryStartElapsed = -1;
+        }
+
+        // Round-Win celebratory sparkles on round winner
+        if (roomPhaseRef.current === 'roundEnd' && roomRoundWinnerIdRef.current) {
+          const rw = smoothedActors.get(roomRoundWinnerIdRef.current);
+          if (rw) {
+            roundCelebrationSparkTimer -= rawDt;
+            if (roundCelebrationSparkTimer <= 0) {
+              roundCelebrationSparkTimer = 0.22;
+              const rwGround = getMapTerrainHeight(mapId, rw.x, rw.z);
+              const pal = resolveSkinVfxPalette(rw.fighterId, rw.skinId ?? 'classic');
+              vfx.spawnSparks(
+                rw.x + (Math.random() - 0.5) * 1.4,
+                rwGround + rw.y + 1.8 + Math.random() * 0.9,
+                rw.z + (Math.random() - 0.5) * 1.4,
+                pal.additiveHex,
+                6,
+                0.7,
+                6,
+                0.45
+              );
+            }
+          }
         }
 
         // Headlock struggle sparks
@@ -1792,6 +1954,7 @@ export const ArenaViewport: React.FC<ArenaViewportProps> = React.memo(({
             localActionTimers.delete(id);
             footstepTimersMap.delete(id);
             statusParticleTimersMap.delete(id);
+            emoteParticleTimersMap.delete(id);
           }
         }
 
@@ -1825,7 +1988,52 @@ export const ArenaViewport: React.FC<ArenaViewportProps> = React.memo(({
           container.style.filter = '';
         }
 
-        if (isAwakeningCutscene && latestSnap.awakeningCutscene) {
+        if (roomPhaseRef.current === 'victory' && podiumManager) {
+          // Dramatic Camera Fly-In onto the 3D Arena Victory Podium + Last-Place Gag
+          lockRing.visible = false;
+          const vTime = Math.max(0, elapsed - victoryStartElapsed);
+          const flyRaw = Math.min(1, vTime / 1.45);
+          const flyEase = 1 - Math.pow(1 - flyRaw, 3);
+          const isPortrait = aspectRef.current < 0.9;
+          const podiumBaseY = getMapTerrainHeight(mapId, 0, 0);
+          const orbitOffset = Math.sin(vTime * 0.45) * 1.15;
+          const startPosX = -5.5;
+          const startPosY = podiumBaseY + 14.5;
+          const startPosZ = 22.5;
+          const targetPosX = (isPortrait ? 0.9 : 1.0) + orbitOffset;
+          const targetPosY = podiumBaseY + (isPortrait ? 5.2 : 4.1);
+          const targetPosZ = isPortrait ? 14.2 : 10.8;
+
+          destPos.set(
+            THREE.MathUtils.lerp(startPosX, targetPosX, flyEase),
+            THREE.MathUtils.lerp(startPosY, targetPosY, flyEase),
+            THREE.MathUtils.lerp(startPosZ, targetPosZ, flyEase)
+          );
+          destLook.set(0.95, podiumBaseY + 1.68, 0.35);
+
+          const camDamp = 1 - Math.exp(-9.5 * rawDt);
+          camPos.lerp(destPos, camDamp);
+          camLook.lerp(destLook, camDamp);
+          camera.position.copy(camPos);
+          camera.lookAt(camLook);
+        } else if (roomPhaseRef.current === 'roundEnd' && roomRoundWinnerIdRef.current && smoothedActors.has(roomRoundWinnerIdRef.current)) {
+          // Short celebratory hero swoop onto the Round Winner
+          lockRing.visible = false;
+          const rw = smoothedActors.get(roomRoundWinnerIdRef.current)!;
+          const rwGround = getMapTerrainHeight(mapId, rw.x, rw.z);
+          const angle = rw.rotY + Math.sin(elapsed * 1.1) * 0.35;
+          destPos.set(
+            rw.x + Math.sin(angle) * 6.4,
+            rwGround + rw.y + 2.55,
+            rw.z + Math.cos(angle) * 6.4
+          );
+          destLook.set(rw.x, rwGround + rw.y + 1.32, rw.z);
+          const camDamp = 1 - Math.exp(-7.5 * rawDt);
+          camPos.lerp(destPos, camDamp);
+          camLook.lerp(destLook, camDamp);
+          camera.position.copy(camPos);
+          camera.lookAt(camLook);
+        } else if (isAwakeningCutscene && latestSnap.awakeningCutscene) {
           const cs = latestSnap.awakeningCutscene;
           const clock = cs.clockSec;
           lockRing.visible = false;
@@ -2222,15 +2430,18 @@ export const ArenaViewport: React.FC<ArenaViewportProps> = React.memo(({
       localActionTimers.clear();
       footstepTimersMap.clear();
       statusParticleTimersMap.clear();
+      emoteParticleTimersMap.clear();
       lockRingGeom.dispose();
       lockRingMat.dispose();
       envTex.dispose();
+      podiumManager?.dispose();
+      podiumManager = null;
       builtMap.dispose();
       vfx.dispose();
       vfxRef.current = null;
       renderer.dispose();
     };
-  }, [mapId, clockOffsetMsRef, jitterMsRef, localControlRef, cameraYawRef, aimPitchRef]);
+  }, [mapId, qualityPreset, clockOffsetMsRef, jitterMsRef, localControlRef, cameraYawRef, aimPitchRef]);
 
   return (
     <div

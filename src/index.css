@@ -1,10 +1,9 @@
 @import "tailwindcss";
 
 @layer base {
-  html, body, #root {
+  html, body {
     width: 100%;
-    max-width: 100dvw;
-    height: 100dvh;
+    height: 100%;
     min-height: 100dvh;
     margin: 0;
     padding: 0;
@@ -14,6 +13,14 @@
     font-family: 'Plus Jakarta Sans', system-ui, sans-serif;
     overscroll-behavior: none;
     -webkit-tap-highlight-color: transparent;
+  }
+
+  #root {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
   }
 }
 
@@ -39,6 +46,19 @@
   padding-right: env(safe-area-inset-right, 0px);
   padding-bottom: env(safe-area-inset-bottom, 0px);
   padding-left: env(safe-area-inset-left, 0px);
+}
+
+.safe-area-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-area-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.safe-area-x {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
 }
 
 @keyframes calloutPop {
@@ -408,3 +428,44 @@
 .animate-awakening-banner {
   animation: awakeningBannerSlide 3.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
+
+@keyframes impactFrameFlash {
+  0% {
+    opacity: 0.95;
+    transform: scale(1.02);
+  }
+  28% {
+    opacity: 0.72;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.06);
+  }
+}
+
+.animate-impact-frame {
+  will-change: transform, opacity;
+  animation: impactFrameFlash 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes lockBustPop {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.35);
+  }
+  65% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.16);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-lock-bust-pop {
+  will-change: transform, opacity;
+  animation: lockBustPop 0.32s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+

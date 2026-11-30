@@ -8,6 +8,7 @@ import type {
   DomainKhenCloneState,
   GameModeId,
   KothZoneState,
+  RoomPhase,
 } from '../shared/gameData.ts';
 import {
   FIGHTER_BY_ID,
@@ -17,6 +18,7 @@ import {
   getObstacleSupportY,
   resolveObstacleCollisions,
 } from '../shared/gameData.ts';
+import { resolveSkinVfxPalette } from '../shared/skinVfxPalettes.ts';
 import {
   DOMAIN_CLASH_DURATION_SEC,
   DOMAIN_CONFIGS,
@@ -47,7 +49,7 @@ export interface DomainModeRoomState extends AwakeningRoomState {
   teamScores: { alpha: number; beta: number };
   modeTimer: number;
   raidBossId: string | null;
-  phase: 'lobby' | 'countdown' | 'combat' | 'roundEnd' | 'victory';
+  phase: RoomPhase;
   winnerId: string | null;
   roundWinnerId: string | null;
 }
@@ -181,6 +183,7 @@ function emitDomainCastPacket(
   helpers: AwakeningHostHelpers
 ): void {
   const cfg = DOMAIN_CONFIGS[actor.fighterId];
+  const pal = resolveSkinVfxPalette(actor.fighterId, actor.skinId);
   helpers.broadcastPacket?.(room, {
     type: 'domain:castStart',
     casterId: actor.playerId,
@@ -192,7 +195,7 @@ function emitDomainCastPacket(
     z: Number(centerZ.toFixed(2)),
     radius,
     castDuration,
-    primaryHex: cfg.primaryHex,
+    primaryHex: pal.isDarkCore ? pal.coreHex : pal.primaryHex,
     timestamp: Date.now(),
   });
 }
@@ -254,11 +257,12 @@ function startDamageDomainClash(
     attackerId: p1.playerId,
     targetId: p2.playerId,
     fighterId: p2.fighterId,
+    skinId: p2.skinId,
     x: centerX,
     y: 1.4,
     z: centerZ,
     radius,
-    colorHex: p2Cfg.primaryHex,
+    colorHex: resolveSkinVfxPalette(p2.fighterId, p2.skinId).primaryHex,
     hitStopMs: 95,
     callout: 'DOMAIN CLASH! MOST DAMAGE WINS!',
   });
@@ -269,6 +273,7 @@ export function handleDomainActivate(
   actor: AwakeningActor,
   helpers: AwakeningHostHelpers
 ): boolean {
+  if (room.gameMode === 'gun_supply_havoc') return false;
   if (room.phase !== 'combat' || room.awakeningPhase === 'CUTSCENE') return false;
   if (room.activeDomainClash) return false;
 
@@ -395,6 +400,7 @@ function startDomainCast(
   helpers: AwakeningHostHelpers
 ): void {
   const cfg = DOMAIN_CONFIGS[actor.fighterId];
+  const pal = resolveSkinVfxPalette(actor.fighterId, actor.skinId);
   const tier = getDomainTierConfig(actor.fighterId);
   actor.domainGauge = 0;
   actor.domainJackpotActive = false;
@@ -413,8 +419,8 @@ function startDomainCast(
     elapsed: 0,
     duration: tier.castTotalSec,
     phase: 'escape_window',
-    primaryHex: cfg.primaryHex,
-    secondaryHex: cfg.secondaryHex,
+    primaryHex: pal.primaryHex,
+    secondaryHex: pal.secondaryHex,
   };
   getOrCreateCastRuntime(castState);
   room.castingDomain = castState;
@@ -445,11 +451,12 @@ function startDomainCast(
     kind: 'domainCastStart',
     attackerId: actor.playerId,
     fighterId: actor.fighterId,
+    skinId: actor.skinId,
     x: castState.centerX,
     y: actor.y + 0.6,
     z: castState.centerZ,
     radius: castState.radius,
-    colorHex: cfg.primaryHex,
+    colorHex: pal.primaryHex,
     hitStopMs: 45,
     callout: `DOMAIN EXPANSION: ${cfg.domainName.toUpperCase()}!`,
   });
@@ -525,6 +532,7 @@ function activateDomainDirect(
     clearDamenDomainRicochetProjectiles(room);
   }
   const cfg = DOMAIN_CONFIGS[actor.fighterId];
+  const pal = resolveSkinVfxPalette(actor.fighterId, actor.skinId);
   const tier = getDomainTierConfig(actor.fighterId);
   const centerX = overrideCenterX ?? actor.x;
   const centerZ = overrideCenterZ ?? actor.z;
@@ -585,8 +593,8 @@ function activateDomainDirect(
     remaining: cfg.durationSec,
     duration: cfg.durationSec,
     sureHitTimer: 0.45,
-    primaryHex: cfg.primaryHex,
-    secondaryHex: cfg.secondaryHex,
+    primaryHex: pal.primaryHex,
+    secondaryHex: pal.secondaryHex,
     jackpotActive: false,
     jackpotHits: 0,
     trappedIds: Array.from(trappedSet),
@@ -608,7 +616,7 @@ function activateDomainDirect(
   room.activeDomain = domState;
 
   if (actor.fighterId === 'prime') {
-    helpers.damageObstaclesInArea(room, centerX, centerZ, radius, 9999, cfg.primaryHex);
+    helpers.damageObstaclesInArea(room, centerX, centerZ, radius, 9999, pal.primaryHex);
     actor.superArmor = true;
     actor.primeDomainBuff = true;
   } else if (actor.fighterId === 'khen') {
@@ -630,11 +638,12 @@ function activateDomainDirect(
     kind: 'domainStart',
     attackerId: actor.playerId,
     fighterId: actor.fighterId,
+    skinId: actor.skinId,
     x: centerX,
     y: actor.y + 1.0,
     z: centerZ,
     radius,
-    colorHex: cfg.primaryHex,
+    colorHex: pal.primaryHex,
     hitStopMs: 80,
     callout: `DOMAIN EXPANSION: ${cfg.domainName.toUpperCase()}!`,
   });
@@ -704,16 +713,18 @@ export function resolveDomainClash(
   loser.damagePhase = getDamagePhase(loser.hp, loser.maxHp, loser.isKO);
 
   const winTier = getDomainTierConfig(winner.fighterId);
+  const winPal = resolveSkinVfxPalette(winner.fighterId, winner.skinId);
   activateDomainDirect(room, winner, helpers, dc.centerX, dc.centerZ, winTier.radius);
   helpers.pushEvent(room, {
     kind: 'domainClashWin',
     attackerId: winner.playerId,
     targetId: loser.playerId,
     fighterId: winner.fighterId,
+    skinId: winner.skinId,
     x: (winner.x + loser.x) * 0.5,
     y: 1.4,
     z: (winner.z + loser.z) * 0.5,
-    colorHex: DOMAIN_CONFIGS[winner.fighterId].primaryHex,
+    colorHex: winPal.primaryHex,
     hitStopMs: 95,
     callout: `${winner.name.toUpperCase()} WON THE CLASH! (${Math.round(dc.p1Damage)} vs ${Math.round(dc.p2Damage)} DMG)`,
   });
@@ -732,14 +743,16 @@ export function registerDamenDomainBulletHit(
     attacker.domainJackpotActive = true;
     dom.jackpotActive = true;
     attacker.mana = attacker.maxMana;
+    const pal = resolveSkinVfxPalette('damen', attacker.skinId);
     helpers.pushEvent(room, {
       kind: 'domainJackpot',
       attackerId: attacker.playerId,
       fighterId: 'damen',
+      skinId: attacker.skinId,
       x: attacker.x,
       y: attacker.y + 1.5,
       z: attacker.z,
-      colorHex: 0xfacc15,
+      colorHex: pal.primaryHex,
       hitStopMs: 75,
       callout: 'JACKPOT! UNLIMITED CHI & ARSENAL!',
     });
@@ -945,6 +958,7 @@ function tickKhenShadowClones(
   dt: number,
   helpers: AwakeningHostHelpers
 ): void {
+  const khenPal = resolveSkinVfxPalette('khen', owner.skinId);
   const enemies = room.actors.filter(
     (a) => a.playerId !== owner.playerId && !a.isKO && !areActorsAllied(owner, a, room.gameMode)
   );
@@ -1019,6 +1033,7 @@ function tickKhenShadowClones(
           id: helpers.makeId('zone'),
           ownerId: owner.playerId,
           fighterId: 'khen',
+          skinId: owner.skinId,
           kind: 'voidDecoy',
           x: originX,
           y: originY,
@@ -1026,7 +1041,7 @@ function tickKhenShadowClones(
           radius: 1.7,
           remaining: 2.0,
           maxDuration: 2.0,
-          colorHex: 0xa855f7,
+          colorHex: khenPal.primaryHex,
           tickTimer: 0,
           hitCooldowns: {},
         });
@@ -1047,6 +1062,7 @@ function tickKhenShadowClones(
           kind: 'shockwave',
           attackerId: owner.playerId,
           fighterId: 'khen',
+          skinId: owner.skinId,
           x: clone.x,
           y: clone.y + 0.9,
           z: clone.z,
@@ -1055,7 +1071,7 @@ function tickKhenShadowClones(
           originZ,
           dirX: ux,
           dirZ: uz,
-          colorHex: 0xa855f7,
+          colorHex: khenPal.primaryHex,
           abilitySlot: 2,
           isComboLink: true,
         });
@@ -1073,7 +1089,7 @@ function tickKhenShadowClones(
               4.8,
               fd > 0.05 ? fdx / fd : ux,
               fd > 0.05 ? fdz / fd : uz,
-              0xa855f7,
+              khenPal.primaryHex,
               true,
               false,
               false,
@@ -1083,7 +1099,7 @@ function tickKhenShadowClones(
           }
         }
       } else if (skillPick === 1) {
-        // Skill 2 (Slot 3): Crescent Wave — twin purple blades + Void Silence Trap anchor
+        // Skill 2 (Slot 3): Crescent Wave — twin moon blades + Void Silence Trap anchor
         clone.skillCd = 1.95 + Math.random() * 0.7;
         clone.swingTimer = 0.32;
         clone.actionState = 'skill';
@@ -1101,7 +1117,7 @@ function tickKhenShadowClones(
             vx: Math.sin(pAng) * 23.0,
             vz: Math.cos(pAng) * 23.0,
             rotY: pAng,
-            colorHex: 0xa855f7,
+            colorHex: khenPal.primaryHex,
             originX: clone.x,
             originY: clone.y + 1.05,
             originZ: clone.z,
@@ -1118,6 +1134,7 @@ function tickKhenShadowClones(
           id: helpers.makeId('zone'),
           ownerId: owner.playerId,
           fighterId: 'khen',
+          skinId: owner.skinId,
           kind: 'voidAnchor',
           x: target.x,
           y: target.y,
@@ -1125,7 +1142,7 @@ function tickKhenShadowClones(
           radius: 3.1,
           remaining: 1.9,
           maxDuration: 1.9,
-          colorHex: 0xa855f7,
+          colorHex: khenPal.primaryHex,
           tickTimer: 0,
           hitCooldowns: {},
         });
@@ -1133,12 +1150,13 @@ function tickKhenShadowClones(
           kind: 'shockwave',
           attackerId: owner.playerId,
           fighterId: 'khen',
+          skinId: owner.skinId,
           x: clone.x,
           y: clone.y + 0.9,
           z: clone.z,
           dirX: ux,
           dirZ: uz,
-          colorHex: 0xa855f7,
+          colorHex: khenPal.primaryHex,
           abilitySlot: 3,
           isComboLink: true,
         });
@@ -1169,7 +1187,7 @@ function tickKhenShadowClones(
               6.8,
               ux,
               uz,
-              0xa855f7,
+              khenPal.primaryHex,
               true,
               false,
               false,
@@ -1195,6 +1213,7 @@ function tickKhenShadowClones(
           kind: 'shockwave',
           attackerId: owner.playerId,
           fighterId: 'khen',
+          skinId: owner.skinId,
           x: midX,
           y: originY + 0.15,
           z: midZ,
@@ -1203,7 +1222,7 @@ function tickKhenShadowClones(
           originZ,
           dirX: ux,
           dirZ: uz,
-          colorHex: 0xa855f7,
+          colorHex: khenPal.primaryHex,
           abilitySlot: 4,
           isComboLink: true,
         });
@@ -1220,12 +1239,13 @@ function tickKhenShadowClones(
         kind: 'crescentSlash',
         attackerId: owner.playerId,
         fighterId: 'khen',
+        skinId: owner.skinId,
         x: target.x,
         y: target.y + 1.05,
         z: target.z,
         dirX: dx / d,
         dirZ: dz / d,
-        colorHex: 0xa855f7,
+        colorHex: khenPal.primaryHex,
       });
       helpers.applyHit(
         room,
@@ -1236,7 +1256,7 @@ function tickKhenShadowClones(
         4.2,
         dx / d,
         dz / d,
-        0xa855f7,
+        khenPal.primaryHex,
         false,
         false,
         false,
@@ -1328,6 +1348,7 @@ function tickJmMirrorTeleportDomain(
     rt.jmBodyHitCooldowns[tid] = Math.max(0, rt.jmBodyHitCooldowns[tid] - dt);
   }
 
+  const jmPal = resolveSkinVfxPalette('jm', owner.skinId);
   // Touch-triggered explosion: touching ANY laser line detonates ONLY that line and leaves all others intact!
   for (const target of room.actors) {
     if (target.playerId === owner.playerId || target.isKO) continue;
@@ -1352,13 +1373,14 @@ function tickJmMirrorTeleportDomain(
         attackerId: owner.playerId,
         targetId: target.playerId,
         fighterId: 'jm',
+        skinId: owner.skinId,
         x: touch.closestX,
         y: groundY + 0.55,
         z: touch.closestZ,
         dirX,
         dirZ,
         radius: 2.6,
-        colorHex: 0x22d3ee,
+        colorHex: jmPal.secondaryHex,
         hitStopMs: 30,
         callout: 'LASER DETONATION!',
       });
@@ -1371,7 +1393,7 @@ function tickJmMirrorTeleportDomain(
         8.5,
         dirX,
         dirZ,
-        0x22d3ee,
+        jmPal.secondaryHex,
         true,
         false,
         false,
@@ -1510,7 +1532,7 @@ function tickJmMirrorTeleportDomain(
             8.0,
             dirX,
             dirZ,
-            0xfef08a,
+            jmPal.primaryHex,
             true,
             false,
             false,
@@ -1538,6 +1560,7 @@ function tickJmMirrorTeleportDomain(
             attackerId: owner.playerId,
             targetId: target.playerId,
             fighterId: 'jm',
+            skinId: owner.skinId,
             originX: rt.jmDashFromX,
             originY: owner.y + 0.65,
             originZ: rt.jmDashFromZ,
@@ -1546,7 +1569,7 @@ function tickJmMirrorTeleportDomain(
             z: owner.z,
             dirX,
             dirZ,
-            colorHex: 0xfef08a,
+            colorHex: jmPal.primaryHex,
             hitStopMs: 32,
           });
 
@@ -1587,16 +1610,17 @@ function tickJmMirrorTeleportDomain(
         owner.vx = 0;
         owner.vz = 0;
 
-        // Leave a permanent glowing golden-cyan laser line on the floor for the full Domain duration
+        // Leave a permanent glowing laser line on the floor for the full Domain duration
         pushJmWebLine(rt, rt.jmDashFromX, rt.jmDashFromZ, owner.x, owner.z);
 
-        // Empower JM's hands on edge rebound so his next skill or M1 fires an extra golden crescent wave!
+        // Empower JM's hands on edge rebound so his next skill or M1 fires an extra crescent wave!
         owner.empoweredM1Ready = true;
 
         helpers.pushEvent(room, {
           kind: 'jmMirrorTeleport',
           attackerId: owner.playerId,
           fighterId: 'jm',
+          skinId: owner.skinId,
           originX: rt.jmDashFromX,
           originY: owner.y + 0.65,
           originZ: rt.jmDashFromZ,
@@ -1605,7 +1629,7 @@ function tickJmMirrorTeleportDomain(
           z: owner.z,
           dirX,
           dirZ,
-          colorHex: 0xfef08a,
+          colorHex: jmPal.primaryHex,
         });
       }
     }
@@ -1771,6 +1795,7 @@ export function tickDomainAndModes(
       } else if (dom.fighterId === 'jm') {
         tickJmMirrorTeleportDomain(room, dom, rt, owner, dt, helpers);
       } else if (dom.fighterId === 'marjohn') {
+        const marjohnPal = resolveSkinVfxPalette('marjohn', owner.skinId);
         // Dodgeable swirling Domain Tornadoes
         rt.marjohnTornadoTimer -= dt;
         if (rt.marjohnTornadoTimer <= 0) {
@@ -1795,7 +1820,7 @@ export function tickDomainAndModes(
             vx: Math.sin(aimAng) * 14.5,
             vz: Math.cos(aimAng) * 14.5,
             rotY: aimAng,
-            colorHex: 0x22d3ee,
+            colorHex: marjohnPal.primaryHex,
             originX: sx,
             originY: sy,
             originZ: sz,
@@ -1812,6 +1837,7 @@ export function tickDomainAndModes(
           });
         }
       } else if (dom.fighterId === 'prime') {
+        const primePal = resolveSkinVfxPalette('prime', owner.skinId);
         // 1. Rapid-Snap Magma Geysers (0.45s crisp telegraph -> soaring molten rock eruption)
         rt.primeTremorTimer -= dt;
         if (rt.primeTremorTimer <= 0) {
@@ -1862,7 +1888,7 @@ export function tickDomainAndModes(
             0,
             0,
             PRIME_DOMAIN_CONFIG.geyserWindupSec,
-            0xf97316
+            primePal.primaryHex
           );
         }
         for (let i = rt.primeTremors.length - 1; i >= 0; i--) {
@@ -1875,11 +1901,12 @@ export function tickDomainAndModes(
               kind: 'craterSlam',
               attackerId: owner.playerId,
               fighterId: 'prime',
+              skinId: owner.skinId,
               x: tr.x,
               y: ty + 0.25,
               z: tr.z,
               radius: tr.radius,
-              colorHex: 0xf97316,
+              colorHex: primePal.primaryHex,
               callout: 'MAGMA GEYSER!',
             });
             for (const target of room.actors) {
@@ -1889,7 +1916,7 @@ export function tickDomainAndModes(
               if (d <= tr.radius && target.y - ty <= 2.6) {
                 const dirX = d > 0.05 ? (target.x - tr.x) / d : 0;
                 const dirZ = d > 0.05 ? (target.z - tr.z) / d : 1;
-                const hit = helpers.applyHit(room, owner, target, 13, 20, 6.5, dirX, dirZ, 0xf97316, true, false, false, false, false);
+                const hit = helpers.applyHit(room, owner, target, 13, 20, 6.5, dirX, dirZ, primePal.primaryHex, true, false, false, false, false);
                 if (hit) {
                   target.yVel = Math.max(target.yVel, 8.2);
                   target.grounded = false;
@@ -1941,17 +1968,18 @@ export function tickDomainAndModes(
             0,
             0,
             PRIME_DOMAIN_CONFIG.meteorWindupSec,
-            0xf43f5e
+            primePal.secondaryHex
           );
           helpers.pushEvent(room, {
             kind: 'meteorFist',
             attackerId: owner.playerId,
             fighterId: 'prime',
+            skinId: owner.skinId,
             x: clamped.x,
             y: ty,
             z: clamped.z,
             radius: PRIME_DOMAIN_CONFIG.meteorRadius,
-            colorHex: 0xf43f5e,
+            colorHex: primePal.secondaryHex,
           });
         }
         for (let i = rt.primeMeteors.length - 1; i >= 0; i--) {
@@ -1964,11 +1992,12 @@ export function tickDomainAndModes(
               kind: 'craterSlam',
               attackerId: owner.playerId,
               fighterId: 'prime',
+              skinId: owner.skinId,
               x: met.x,
               y: ty + 0.3,
               z: met.z,
               radius: met.radius,
-              colorHex: 0xf43f5e,
+              colorHex: primePal.secondaryHex,
               hitStopMs: 25,
               callout: 'METEOR FIST!',
             });
@@ -1979,7 +2008,7 @@ export function tickDomainAndModes(
               if (d <= met.radius && target.y - ty <= 3.0) {
                 const dirX = d > 0.05 ? (target.x - met.x) / d : 0;
                 const dirZ = d > 0.05 ? (target.z - met.z) / d : 1;
-                const hit = helpers.applyHit(room, owner, target, 15, 22, 8.0, dirX, dirZ, 0xf43f5e, true, false, false, true, false);
+                const hit = helpers.applyHit(room, owner, target, 15, 22, 8.0, dirX, dirZ, primePal.secondaryHex, true, false, false, true, false);
                 if (hit) {
                   target.yVel = Math.max(target.yVel, 6.8);
                   target.grounded = false;
@@ -1989,7 +2018,8 @@ export function tickDomainAndModes(
           }
         }
       } else if (dom.fighterId === 'damen' && owner.domainJackpotActive) {
-        // Non-homing aimed golden-neon ricochet Jackpot bullets (bounce indefinitely until Domain ends!)
+        const damenPal = resolveSkinVfxPalette('damen', owner.skinId);
+        // Non-homing aimed ricochet Jackpot bullets (bounce indefinitely until Domain ends!)
         dom.sureHitTimer -= dt;
         if (dom.sureHitTimer <= 0) {
           dom.sureHitTimer = 0.65;
@@ -2015,7 +2045,7 @@ export function tickDomainAndModes(
                 vx: Math.sin(ang) * 27.0,
                 vz: Math.cos(ang) * 27.0,
                 rotY: ang,
-                colorHex: owner.skinId === 'ascended' ? 0x18181b : 0xfef08a,
+                colorHex: damenPal.primaryHex,
                 originX: owner.x,
                 originY: owner.y + 1.35,
                 originZ: owner.z,
@@ -2052,6 +2082,7 @@ export function tickDomainAndModes(
         if (dom.fighterId === 'marjohn') {
           landMarjohnFlight(owner);
         }
+        const endPal = resolveSkinVfxPalette(dom.fighterId, owner.skinId);
         helpers.pushEvent(room, {
           kind: 'domainEnd',
           attackerId: owner.playerId,
@@ -2060,7 +2091,7 @@ export function tickDomainAndModes(
           x: dom.centerX,
           y: 1.0,
           z: dom.centerZ,
-          colorHex: dom.fighterId === 'damen' && owner.skinId === 'ascended' ? 0x18181b : cfg.primaryHex,
+          colorHex: endPal.primaryHex,
           callout: `${dom.domainName.toUpperCase()} FADED`,
         });
       }
@@ -2104,7 +2135,7 @@ export function tickDomainAndModes(
         insideActors.push(actor);
         kz.scores[actor.playerId] = Number(((kz.scores[actor.playerId] ?? 0) + dt * 2.0).toFixed(2));
         actor.mana = Math.min(actor.maxMana, actor.mana + 5.0 * dt);
-        actor.domainGauge = addDomainCharge(actor.domainGauge ?? 0, 3.2 * dt);
+        actor.domainGauge = addDomainCharge(actor.domainGauge ?? 0, 1.6 * dt);
       }
     }
     kz.contested = insideActors.length > 1;

@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   detectQualityTier,
+  resolveEffectiveQualityTier,
   resolveRenderProfile,
   stepAdaptivePixelRatio,
   quantizeNetFloat,
@@ -23,13 +24,20 @@ describe('perfConfig quality tiering', () => {
       hasCoarsePointer: false,
     });
     assert.equal(tier, 'software');
+    const overrideTier = resolveEffectiveQualityTier('high', {
+      isSoftwareGl: true,
+      viewportWidth: 1440,
+      viewportHeight: 900,
+      devicePixelRatio: 2,
+    });
+    assert.equal(overrideTier, 'software');
     const profile = resolveRenderProfile(tier, 2);
     assert.equal(profile.initialPixelRatio, 1);
     assert.equal(profile.maxPixelRatio, 1);
     assert.equal(profile.antialias, false);
   });
 
-  it('assigns low tier for typical mobile phone portrait/landscape with coarse pointer', () => {
+  it('assigns crisp medium/high tiers for modern mobile phones and honors manual presets', () => {
     const portraitTier = detectQualityTier({
       isSoftwareGl: false,
       viewportWidth: 390,
@@ -39,27 +47,39 @@ describe('perfConfig quality tiering', () => {
       deviceMemoryGb: 4,
       hasCoarsePointer: true,
     });
-    assert.equal(portraitTier, 'low');
+    assert.equal(portraitTier, 'medium');
 
-    const landscapeTier = detectQualityTier({
+    const flagshipTier = detectQualityTier({
       isSoftwareGl: false,
       viewportWidth: 844,
       viewportHeight: 390,
       devicePixelRatio: 3,
-      hardwareConcurrency: 6,
-      deviceMemoryGb: 4,
+      hardwareConcurrency: 8,
+      deviceMemoryGb: 8,
       hasCoarsePointer: true,
     });
-    assert.equal(landscapeTier, 'low');
+    assert.equal(flagshipTier, 'high');
 
-    const profile = resolveRenderProfile('low', 3);
-    assert.ok(profile.initialPixelRatio <= 1.2);
-    assert.equal(profile.enableBumpMap, false);
-    assert.equal(profile.groundTexSize, 256);
-    assert.equal(profile.allowCutsceneCssFilter, false);
+    const medProfile = resolveRenderProfile('medium', 3);
+    assert.ok(medProfile.initialPixelRatio >= 1.6);
+    assert.ok(medProfile.minPixelRatio >= 1.2);
+    assert.equal(medProfile.antialias, true);
+    assert.equal(medProfile.enableBumpMap, true);
+    assert.equal(medProfile.groundTexSize, 768);
+    assert.ok(medProfile.maxAnisotropy >= 4);
+
+    assert.equal(
+      resolveEffectiveQualityTier('low', {
+        isSoftwareGl: false,
+        viewportWidth: 1440,
+        viewportHeight: 900,
+        devicePixelRatio: 2,
+      }),
+      'low',
+    );
   });
 
-  it('assigns high tier for capable desktop monitors', () => {
+  it('assigns high tier for capable desktop monitors with 1024px HD textures', () => {
     const tier = detectQualityTier({
       isSoftwareGl: false,
       viewportWidth: 1440,
@@ -71,9 +91,10 @@ describe('perfConfig quality tiering', () => {
     });
     assert.equal(tier, 'high');
     const profile = resolveRenderProfile(tier, 2);
-    assert.equal(profile.terrainSegments, 48);
-    assert.equal(profile.groundTexSize, 512);
-    assert.equal(profile.maxPixelRatio, 2);
+    assert.equal(profile.terrainSegments, 96);
+    assert.equal(profile.groundTexSize, 1024);
+    assert.equal(profile.initialPixelRatio, 2);
+    assert.equal(profile.maxAnisotropy, 8);
   });
 });
 

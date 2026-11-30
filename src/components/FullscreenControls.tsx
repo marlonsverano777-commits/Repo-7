@@ -66,21 +66,23 @@ export const FullscreenControls: React.FC<FullscreenControlsProps> = ({
           </button>
         )}
 
-        {!isInstalled && canUseFullscreenApi && (
+        {canUseFullscreenApi && (
           <button
             type="button"
+            data-testid="fullscreen-toggle-btn"
             onClick={toggleFs}
-            title={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen (Hide URL Bar)'}
-            className={`rounded-lg ${buttonTheme} font-semibold flex items-center gap-1.5 transition shadow-sm cursor-pointer ${
-              compact ? 'min-h-[32px] min-w-[32px] sm:min-h-[36px] sm:min-w-[36px] px-2 text-[11px]' : 'min-h-[38px] px-3 text-xs'
+            title={isFullscreen ? 'Exit Fullscreen' : 'Cover Whole Screen'}
+            aria-label={isFullscreen ? 'Exit Fullscreen' : 'Cover Whole Screen'}
+            className={`ui-interactive rounded-lg ${buttonTheme} font-display font-bold flex items-center gap-1 transition shadow-sm cursor-pointer ${
+              compact ? 'min-h-[30px] min-w-[30px] sm:min-h-[36px] sm:px-2 px-1.5 text-[11px]' : 'min-h-[38px] px-3 text-xs'
             }`}
           >
             {isFullscreen ? (
-              <Minimize2 className={`w-3.5 h-3.5 ${variant === 'dark' ? 'text-sky-400' : 'text-sky-600'}`} />
+              <Minimize2 className={`w-3.5 h-3.5 shrink-0 ${variant === 'dark' ? 'text-sky-400' : 'text-sky-600'}`} />
             ) : (
-              <Maximize2 className={`w-3.5 h-3.5 ${variant === 'dark' ? 'text-amber-400' : 'text-amber-600'}`} />
+              <Maximize2 className={`w-3.5 h-3.5 shrink-0 ${variant === 'dark' ? 'text-amber-400' : 'text-amber-600'}`} />
             )}
-            {!compact && <span>{isFullscreen ? 'Exit Full' : 'Fullscreen'}</span>}
+            {!compact && <span>{isFullscreen ? 'Window' : 'Whole Screen'}</span>}
           </button>
         )}
       </div>

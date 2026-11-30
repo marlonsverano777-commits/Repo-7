@@ -1,4 +1,29 @@
 export type QualityTier = 'software' | 'low' | 'medium' | 'high';
+export type QualityPreset = 'auto' | 'low' | 'medium' | 'high';
+
+const QUALITY_PRESET_STORAGE_KEY = 'koopal_quality_preset_v1';
+
+export function loadSavedQualityPreset(): QualityPreset {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return 'auto';
+    const raw = window.localStorage.getItem(QUALITY_PRESET_STORAGE_KEY);
+    if (raw === 'low' || raw === 'medium' || raw === 'high' || raw === 'auto') {
+      return raw;
+    }
+  } catch {
+    // ignore storage restriction
+  }
+  return 'auto';
+}
+
+export function saveQualityPreset(preset: QualityPreset): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(QUALITY_PRESET_STORAGE_KEY, preset);
+  } catch {
+    // ignore storage restriction
+  }
+}
 
 export interface DeviceCapabilityInput {
   isSoftwareGl: boolean;
@@ -54,10 +79,10 @@ export interface RttSampleResult {
 }
 
 /**
- * Classifies client device capabilities into a rendering quality tier.
- * Software WebGL uses strict minimal work at pixelRatio 1.
- * Phones (coarse pointer or compact viewport) default to 'low' or 'medium'
- * to sustain smooth 60fps without thermal throttling or GPU fill-rate stalls.
+ * Classifies client device capabilities into a crisp-clarity rendering quality tier.
+ * Software WebGL uses minimal work at pixelRatio 1.
+ * Modern mobile phones now default to 'medium' (or 'high' on flagship hardware)
+ * so ground, props, and fighters look razor-sharp while locking at 60 FPS.
  */
 export function detectQualityTier(input: DeviceCapabilityInput): QualityTier {
   if (input.isSoftwareGl) return 'software';
@@ -66,17 +91,17 @@ export function detectQualityTier(input: DeviceCapabilityInput): QualityTier {
   const maxSide = Math.max(input.viewportWidth, input.viewportHeight);
   const cores = input.hardwareConcurrency ?? 4;
   const mem = input.deviceMemoryGb ?? 4;
-  const isPhoneSized = minSide <= 540 || maxSide <= 900 && Boolean(input.hasCoarsePointer);
+  const isPhoneSized = minSide <= 540 || (maxSide <= 900 && Boolean(input.hasCoarsePointer));
 
   if (mem <= 2 || cores <= 2) {
     return 'low';
   }
 
   if (input.hasCoarsePointer && isPhoneSized) {
-    if (cores >= 8 && mem >= 6 && minSide >= 412) {
-      return 'medium';
+    if (cores >= 8 && mem >= 6 && input.devicePixelRatio >= 2) {
+      return 'high';
     }
-    return 'low';
+    return 'medium';
   }
 
   if (input.hasCoarsePointer || minSide < 780 || cores <= 4 || mem <= 4) {
@@ -84,6 +109,17 @@ export function detectQualityTier(input: DeviceCapabilityInput): QualityTier {
   }
 
   return 'high';
+}
+
+export function resolveEffectiveQualityTier(
+  preset: QualityPreset,
+  input: DeviceCapabilityInput,
+): QualityTier {
+  if (input.isSoftwareGl) return 'software';
+  if (preset === 'low' || preset === 'medium' || preset === 'high') {
+    return preset;
+  }
+  return detectQualityTier(input);
 }
 
 export function resolveRenderProfile(
@@ -114,54 +150,54 @@ export function resolveRenderProfile(
     case 'low':
       return {
         tier,
-        maxPixelRatio: Math.min(safeDpr, 1.35),
-        minPixelRatio: 0.8,
-        initialPixelRatio: Math.min(safeDpr, 1.15),
-        antialias: false,
-        maxAnisotropy: 1,
-        terrainSegments: 28,
+        maxPixelRatio: Math.min(safeDpr, 1.5),
+        minPixelRatio: Math.min(safeDpr, 1.0),
+        initialPixelRatio: Math.min(safeDpr, 1.35),
+        antialias: true,
+        maxAnisotropy: 2,
+        terrainSegments: 48,
         enableBumpMap: false,
-        groundTexSize: 256,
-        moteCount: 20,
-        vfxQualityScale: 0.65,
+        groundTexSize: 512,
+        moteCount: 24,
+        vfxQualityScale: 0.78,
         shadowMapEnabled: false,
         allowCutsceneCssFilter: false,
-        statusParticleIntervalSec: 0.22,
+        statusParticleIntervalSec: 0.2,
         orbIndicatorIntervalMs: 120,
       };
     case 'medium':
       return {
         tier,
-        maxPixelRatio: Math.min(safeDpr, 1.6),
-        minPixelRatio: 0.9,
-        initialPixelRatio: Math.min(safeDpr, 1.4),
+        maxPixelRatio: Math.min(safeDpr, 1.85),
+        minPixelRatio: Math.min(safeDpr, 1.25),
+        initialPixelRatio: Math.min(safeDpr, 1.65),
         antialias: true,
-        maxAnisotropy: 2,
-        terrainSegments: 36,
+        maxAnisotropy: 4,
+        terrainSegments: 64,
         enableBumpMap: true,
-        groundTexSize: 384,
-        moteCount: 30,
-        vfxQualityScale: 0.85,
+        groundTexSize: 768,
+        moteCount: 38,
+        vfxQualityScale: 0.92,
         shadowMapEnabled: false,
         allowCutsceneCssFilter: true,
-        statusParticleIntervalSec: 0.16,
-        orbIndicatorIntervalMs: 110,
+        statusParticleIntervalSec: 0.14,
+        orbIndicatorIntervalMs: 105,
       };
     case 'high':
     default:
       return {
         tier: 'high',
-        maxPixelRatio: Math.min(safeDpr, 2),
-        minPixelRatio: 1,
-        initialPixelRatio: Math.min(safeDpr, 2),
+        maxPixelRatio: Math.min(safeDpr, 2.25),
+        minPixelRatio: Math.min(safeDpr, 1.4),
+        initialPixelRatio: Math.min(safeDpr, 2.0),
         antialias: true,
-        maxAnisotropy: 4,
-        terrainSegments: 48,
+        maxAnisotropy: 8,
+        terrainSegments: 96,
         enableBumpMap: true,
-        groundTexSize: 512,
-        moteCount: 44,
+        groundTexSize: 1024,
+        moteCount: 52,
         vfxQualityScale: 1,
-        shadowMapEnabled: true,
+        shadowMapEnabled: false,
         allowCutsceneCssFilter: true,
         statusParticleIntervalSec: 0.11,
         orbIndicatorIntervalMs: 100,
@@ -170,9 +206,9 @@ export function resolveRenderProfile(
 }
 
 /**
- * Hysteresis-driven dynamic pixel ratio controller.
- * Avoids thrashing resolution every frame: requires sustained slow frames to drop,
- * and sustained fast frames to step back up. Software WebGL stays locked at 1.
+ * Hysteresis-driven dynamic pixel ratio controller locked around 60 FPS.
+ * Avoids thrashing resolution every frame: requires sustained slow frames (>20.5ms)
+ * to step down gently without dipping below crisp minDpr, and steps back up at <15.2ms.
  */
 export function stepAdaptivePixelRatio(input: AdaptiveDprInput): AdaptiveDprResult {
   if (input.isSoftwareGl) {
@@ -189,17 +225,17 @@ export function stepAdaptivePixelRatio(input: AdaptiveDprInput): AdaptiveDprResu
   let lowLoadWindows = input.lowLoadWindows;
   let nextDpr = clampedCurrent;
 
-  if (input.avgFrameMs > 23.5) {
+  if (input.avgFrameMs > 20.5) {
     highLoadWindows += 1;
     lowLoadWindows = 0;
     if (highLoadWindows >= 3 && clampedCurrent > input.minDpr) {
-      nextDpr = Math.max(input.minDpr, Math.round((clampedCurrent - 0.15) * 20) / 20);
+      nextDpr = Math.max(input.minDpr, Math.round((clampedCurrent - 0.1) * 20) / 20);
       highLoadWindows = 0;
     }
-  } else if (input.avgFrameMs < 14.5) {
+  } else if (input.avgFrameMs < 15.2) {
     lowLoadWindows += 1;
     highLoadWindows = 0;
-    if (lowLoadWindows >= 5 && clampedCurrent < input.maxDpr) {
+    if (lowLoadWindows >= 4 && clampedCurrent < input.maxDpr) {
       nextDpr = Math.min(input.maxDpr, Math.round((clampedCurrent + 0.1) * 20) / 20);
       lowLoadWindows = 0;
     }

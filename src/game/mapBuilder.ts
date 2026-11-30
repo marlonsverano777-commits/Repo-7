@@ -19,6 +19,13 @@ import {
   getMapStatic3DZones,
   getStatic3DZoneTopAt,
 } from './mapLogic.ts';
+import { MAP_VISUAL_PROFILES, createWeatherParticleSeeds } from './mapThemes.ts';
+import {
+  applyAnimeCelRim,
+  createAnimeLavaMaterial,
+  createAnimeSkyDome,
+  createAnimeWaterMaterial,
+} from './mapShaders.ts';
 import type { VFXManager } from './vfxManager.ts';
 
 export function detectSoftwareWebGL(): boolean {
@@ -43,8 +50,8 @@ export interface MapQualityOptions {
   moteCount?: number;
 }
 
-function createProceduralGroundTex(mapId: MapId, texSize = 512): THREE.CanvasTexture {
-  const size = Math.max(128, Math.min(512, Math.round(texSize)));
+function createProceduralGroundTex(mapId: MapId, texSize = 768): THREE.CanvasTexture {
+  const size = Math.max(256, Math.min(1024, Math.round(texSize)));
   const c = document.createElement('canvas');
   c.width = size;
   c.height = size;
@@ -54,95 +61,213 @@ function createProceduralGroundTex(mapId: MapId, texSize = 512): THREE.CanvasTex
   }
 
   if (mapId === 'shibuya') {
-    ctx.fillStyle = '#334155';
+    // Rich wet urban asphalt with layered aggregate flecks & subtle gloss puddles
+    const grad = ctx.createLinearGradient(0, 0, 512, 512);
+    grad.addColorStop(0, '#2d3748');
+    grad.addColorStop(0.5, '#334155');
+    grad.addColorStop(1, '#283244');
+    ctx.fillStyle = grad;
     ctx.fillRect(0, 0, 512, 512);
-    for (let i = 0; i < 1200; i++) {
-      ctx.fillStyle =
-        i % 3 === 0
-          ? 'rgba(148, 163, 184, 0.14)'
-          : i % 3 === 1
-          ? 'rgba(15, 23, 42, 0.22)'
-          : 'rgba(226, 232, 240, 0.08)';
-      ctx.fillRect((i * 79) % 512, (i * 151) % 512, 3 + (i % 4), 3 + (i % 3));
+
+    // Subtle puddle sheen blobs
+    for (let i = 0; i < 14; i++) {
+      const px = (i * 173 + 40) % 512;
+      const py = (i * 229 + 60) % 512;
+      const r = 24 + (i % 4) * 14;
+      const rg = ctx.createRadialGradient(px, py, 2, px, py, r);
+      rg.addColorStop(0, 'rgba(125, 211, 252, 0.10)');
+      rg.addColorStop(1, 'rgba(15, 23, 42, 0.0)');
+      ctx.fillStyle = rg;
+      ctx.beginPath();
+      ctx.arc(px, py, r, 0, Math.PI * 2);
+      ctx.fill();
     }
-    ctx.strokeStyle = 'rgba(203, 213, 225, 0.14)';
+
+    for (let i = 0; i < 1400; i++) {
+      ctx.fillStyle =
+        i % 4 === 0
+          ? 'rgba(148, 163, 184, 0.14)'
+          : i % 4 === 1
+          ? 'rgba(15, 23, 42, 0.24)'
+          : i % 4 === 2
+          ? 'rgba(226, 232, 240, 0.08)'
+          : 'rgba(56, 189, 248, 0.06)';
+      ctx.fillRect((i * 79) % 512, (i * 151) % 512, 2 + (i % 3), 2 + (i % 3));
+    }
+
+    // Crisp subtle expansion joints instead of raw boxes
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.35)';
     ctx.lineWidth = 2;
-    for (let x = 0; x < 512; x += 128) {
-      ctx.strokeRect(x + 1, 1, 126, 510);
+    for (let x = 0; x < 512; x += 256) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, 512);
+      ctx.stroke();
     }
   } else if (mapId === 'meadow') {
-    ctx.fillStyle = '#477614';
+    // Sun-warmed ancient sandstone & travertine flagstones mixed with olive-moss seams
+    ctx.fillStyle = '#c2a878';
     ctx.fillRect(0, 0, 512, 512);
-    for (let i = 0; i < 900; i++) {
-      ctx.fillStyle =
-        i % 3 === 0
-          ? 'rgba(132, 204, 22, 0.22)'
-          : i % 3 === 1
-          ? 'rgba(54, 83, 20, 0.26)'
-          : 'rgba(163, 230, 53, 0.14)';
-      ctx.fillRect((i * 67) % 512, (i * 131) % 512, 5 + (i % 8), 5 + (i % 7));
+
+    const tileH = 64;
+    const tileW = 128;
+    for (let row = 0; row < 8; row++) {
+      const offset = (row % 2) * (tileW * 0.5);
+      for (let col = -1; col < 5; col++) {
+        const x = col * tileW + offset;
+        const y = row * tileH;
+        const seed = (row * 7 + col * 13 + 31) % 5;
+        ctx.fillStyle =
+          seed === 0
+            ? '#cbb282'
+            : seed === 1
+            ? '#b89b67'
+            : seed === 2
+            ? '#d6be90'
+            : seed === 3
+            ? '#a98c58'
+            : '#c6aa77';
+        ctx.fillRect(x + 2, y + 2, tileW - 4, tileH - 4);
+        // Sunlit top bevel highlight
+        ctx.fillStyle = 'rgba(254, 249, 195, 0.22)';
+        ctx.fillRect(x + 3, y + 3, tileW - 6, 4);
+        // Shadow mortar crease
+        ctx.fillStyle = 'rgba(69, 26, 3, 0.16)';
+        ctx.fillRect(x + 2, y + tileH - 5, tileW - 4, 3);
+      }
     }
-    ctx.strokeStyle = 'rgba(254, 240, 138, 0.14)';
-    ctx.lineWidth = 2;
+    // Delicate meadow moss & sandstone grain flecks
+    for (let i = 0; i < 650; i++) {
+      ctx.fillStyle =
+        i % 5 === 0 ? 'rgba(101, 163, 13, 0.22)' : 'rgba(120, 113, 108, 0.14)';
+      ctx.fillRect((i * 67) % 512, (i * 131) % 512, 3 + (i % 5), 3 + (i % 4));
+    }
+  } else if (mapId === 'grassfield') {
+    // Lush painterly anime Ghibli-style emerald turf (zero grid lines!)
+    const grad = ctx.createRadialGradient(256, 256, 30, 256, 256, 360);
+    grad.addColorStop(0, '#46a035');
+    grad.addColorStop(0.6, '#3b8c2b');
+    grad.addColorStop(1, '#327b25');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 512, 512);
+
+    // Soft organic clover & sun-dappled meadow patches
+    for (let i = 0; i < 28; i++) {
+      const px = (i * 97 + 20) % 512;
+      const py = (i * 163 + 30) % 512;
+      const r = 22 + (i % 5) * 10;
+      ctx.fillStyle = i % 2 === 0 ? 'rgba(163, 230, 53, 0.14)' : 'rgba(21, 128, 61, 0.16)';
+      ctx.beginPath();
+      ctx.arc(px, py, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Painterly diagonal grass brushstroke tufts
+    for (let i = 0; i < 1600; i++) {
+      const gx = (i * 71) % 512;
+      const gy = (i * 139) % 512;
+      ctx.strokeStyle =
+        i % 4 === 0
+          ? 'rgba(190, 242, 100, 0.28)'
+          : i % 4 === 1
+          ? 'rgba(22, 101, 52, 0.28)'
+          : i % 4 === 2
+          ? 'rgba(134, 239, 172, 0.22)'
+          : 'rgba(74, 222, 128, 0.20)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(gx, gy);
+      ctx.lineTo(gx + ((i % 3) - 1) * 3, gy - (6 + (i % 6)));
+      ctx.stroke();
+    }
+
+    // Tiny sunlit wildflower petals scattered gently across the grass
+    const flowerCols = ['rgba(254, 249, 195, 0.72)', 'rgba(255, 255, 255, 0.65)', 'rgba(251, 207, 232, 0.6)'];
+    for (let i = 0; i < 48; i++) {
+      ctx.fillStyle = flowerCols[i % flowerCols.length];
+      ctx.beginPath();
+      ctx.arc((i * 113 + 17) % 512, (i * 197 + 29) % 512, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (mapId === 'maze') {
+    // Engraved arcane slate flagstones with glowing cyan circuit/rune inlays
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, 512, 512);
     for (let x = 0; x < 512; x += 64) {
       for (let y = 0; y < 512; y += 64) {
+        const checker = (x / 64 + y / 64) % 2 === 0;
+        ctx.fillStyle = checker ? '#1e293b' : '#172135';
+        ctx.fillRect(x + 3, y + 3, 58, 58);
+        // Subtle bevel highlight
+        ctx.fillStyle = 'rgba(148, 163, 184, 0.14)';
+        ctx.fillRect(x + 4, y + 4, 56, 3);
+        // Glowing arcane mortar seam
+        ctx.strokeStyle = checker ? 'rgba(56, 189, 248, 0.34)' : 'rgba(129, 140, 248, 0.28)';
+        ctx.lineWidth = 1.5;
         ctx.strokeRect(x + 2, y + 2, 60, 60);
       }
     }
-  } else if (mapId === 'grassfield') {
-    ctx.fillStyle = '#3f8f29';
-    ctx.fillRect(0, 0, 512, 512);
-    for (let i = 0; i < 1400; i++) {
-      ctx.fillStyle =
-        i % 3 === 0
-          ? 'rgba(134, 239, 172, 0.16)'
-          : i % 3 === 1
-          ? 'rgba(22, 101, 52, 0.22)'
-          : 'rgba(163, 230, 53, 0.18)';
-      ctx.fillRect((i * 71) % 512, (i * 139) % 512, 3 + (i % 4), 7 + (i % 6));
-    }
-  } else if (mapId === 'maze') {
-    ctx.fillStyle = '#1e293b';
-    ctx.fillRect(0, 0, 512, 512);
-    for (let x = 0; x < 512; x += 64) {
-      for (let y = 0; y < 512; y += 64) {
-        ctx.fillStyle = (x / 64 + y / 64) % 2 === 0 ? 'rgba(51, 65, 85, 0.42)' : 'rgba(15, 23, 42, 0.38)';
-        ctx.fillRect(x + 2, y + 2, 60, 60);
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.26)';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(x + 1, y + 1, 62, 62);
+    // Corner rune nodes on intersecting slabs
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.45)';
+    for (let x = 64; x < 512; x += 128) {
+      for (let y = 64; y < 512; y += 128) {
+        ctx.fillRect(x - 3, y - 3, 6, 6);
       }
     }
   } else if (mapId === 'temple') {
-    ctx.fillStyle = '#383242';
+    // Weathered mossy slate shrine stones with warm twilight mortar highlights
+    ctx.fillStyle = '#2d2638';
     ctx.fillRect(0, 0, 512, 512);
-    for (let x = 0; x < 512; x += 64) {
-      for (let y = 0; y < 512; y += 64) {
-        ctx.fillStyle = (x / 64 + y / 64) % 2 === 0 ? 'rgba(71, 85, 105, 0.28)' : 'rgba(30, 41, 59, 0.26)';
+    for (let row = 0; row < 8; row++) {
+      const off = (row % 2) * 32;
+      for (let col = -1; col < 9; col++) {
+        const x = col * 64 + off;
+        const y = row * 64;
+        const alt = (row + col) % 3;
+        ctx.fillStyle = alt === 0 ? '#3f384f' : alt === 1 ? '#342e42' : '#473e57';
         ctx.fillRect(x + 2, y + 2, 60, 60);
-        ctx.strokeStyle = 'rgba(251, 146, 60, 0.24)';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(x + 1, y + 1, 62, 62);
+        ctx.fillStyle = 'rgba(253, 186, 116, 0.12)';
+        ctx.fillRect(x + 3, y + 3, 58, 3);
+        ctx.strokeStyle = 'rgba(251, 146, 60, 0.2)';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(x + 2, y + 2, 60, 60);
       }
+    }
+    for (let i = 0; i < 420; i++) {
+      ctx.fillStyle = i % 3 === 0 ? 'rgba(101, 163, 13, 0.24)' : 'rgba(249, 168, 212, 0.12)';
+      ctx.fillRect((i * 83) % 512, (i * 149) % 512, 3 + (i % 4), 3 + (i % 4));
     }
   } else {
-    ctx.fillStyle = '#151526';
+    // Obsidian volcanic basalt slabs with glowing amethyst/magma cracks
+    ctx.fillStyle = '#12101f';
     ctx.fillRect(0, 0, 512, 512);
-    ctx.strokeStyle = 'rgba(168, 85, 247, 0.28)';
-    ctx.lineWidth = 2;
-    for (let x = 0; x < 512; x += 64) {
-      for (let y = 0; y < 512; y += 64) {
-        ctx.strokeRect(x + 1, y + 1, 62, 62);
+    for (let row = 0; row < 8; row++) {
+      const off = (row % 2) * 32;
+      for (let col = -1; col < 9; col++) {
+        const x = col * 64 + off;
+        const y = row * 64;
+        ctx.fillStyle = (row + col) % 2 === 0 ? '#1b1730' : '#141124';
+        ctx.fillRect(x + 2, y + 2, 60, 60);
       }
     }
-    ctx.strokeStyle = 'rgba(192, 132, 252, 0.36)';
+    ctx.strokeStyle = 'rgba(168, 85, 247, 0.32)';
     ctx.lineWidth = 2;
-    for (let i = 0; i < 24; i++) {
+    for (let i = 0; i < 28; i++) {
       ctx.beginPath();
       const sx = (i * 89) % 512;
       const sy = (i * 137) % 512;
       ctx.moveTo(sx, sy);
-      ctx.lineTo(sx + ((i % 2 === 0 ? 1 : -1) * 65), sy + ((i % 3 === 0 ? 1 : -1) * 58));
+      ctx.lineTo(sx + ((i % 2 === 0 ? 1 : -1) * 55), sy + ((i % 3 === 0 ? 1 : -1) * 48));
+      ctx.stroke();
+    }
+    ctx.strokeStyle = 'rgba(249, 115, 22, 0.28)';
+    ctx.lineWidth = 1.5;
+    for (let i = 0; i < 14; i++) {
+      ctx.beginPath();
+      const sx = (i * 127 + 20) % 512;
+      const sy = (i * 179 + 30) % 512;
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(sx + ((i % 2 === 0 ? -1 : 1) * 42), sy + 36);
       ctx.stroke();
     }
   }
@@ -150,40 +275,48 @@ function createProceduralGroundTex(mapId: MapId, texSize = 512): THREE.CanvasTex
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(34, 34);
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = true;
+  tex.repeat.set(mapId === 'grassfield' ? 24 : 30, mapId === 'grassfield' ? 24 : 30);
   return tex;
 }
 
-function createProceduralBumpTex(mapId: MapId): THREE.CanvasTexture {
+function createProceduralBumpTex(mapId: MapId, texSize = 512): THREE.CanvasTexture {
+  const size = texSize >= 768 ? 512 : 256;
   const c = document.createElement('canvas');
-  c.width = 256;
-  c.height = 256;
+  c.width = size;
+  c.height = size;
   const ctx = c.getContext('2d')!;
+  if (size !== 256) {
+    ctx.scale(size / 256, size / 256);
+  }
   ctx.fillStyle = '#808080';
   ctx.fillRect(0, 0, 256, 256);
 
   if (mapId === 'shibuya') {
-    for (let i = 0; i < 800; i++) {
-      const shade = 115 + (i % 4) * 12;
+    for (let i = 0; i < 900; i++) {
+      const shade = 112 + (i % 5) * 11;
       ctx.fillStyle = `rgb(${shade},${shade},${shade})`;
       ctx.fillRect((i * 53) % 256, (i * 113) % 256, 2, 2);
     }
   } else if (mapId === 'meadow') {
-    for (let i = 0; i < 650; i++) {
-      const shade = 110 + (i % 5) * 14;
-      ctx.fillStyle = `rgb(${shade},${shade},${shade})`;
-      ctx.fillRect((i * 73) % 256, (i * 137) % 256, 4, 8);
-    }
-    ctx.strokeStyle = '#555555';
+    ctx.strokeStyle = '#484848';
     ctx.lineWidth = 2;
-    for (let x = 0; x < 256; x += 32) {
-      for (let y = 0; y < 256; y += 32) {
-        ctx.strokeRect(x + 1, y + 1, 30, 30);
+    for (let row = 0; row < 8; row++) {
+      const off = (row % 2) * 32;
+      for (let col = -1; col < 5; col++) {
+        const x = col * 64 + off;
+        const y = row * 32;
+        const shade = 124 + ((row + col) % 3) * 10;
+        ctx.fillStyle = `rgb(${shade},${shade},${shade})`;
+        ctx.fillRect(x + 2, y + 2, 60, 28);
+        ctx.strokeRect(x + 1, y + 1, 62, 30);
       }
     }
   } else if (mapId === 'grassfield') {
-    for (let i = 0; i < 750; i++) {
-      const shade = 112 + (i % 4) * 12;
+    for (let i = 0; i < 950; i++) {
+      const shade = 110 + (i % 5) * 12;
       ctx.fillStyle = `rgb(${shade},${shade},${shade})`;
       ctx.fillRect((i * 61) % 256, (i * 109) % 256, 2, 6);
     }
@@ -192,7 +325,7 @@ function createProceduralBumpTex(mapId: MapId): THREE.CanvasTexture {
     ctx.lineWidth = 3;
     for (let x = 0; x < 256; x += 32) {
       for (let y = 0; y < 256; y += 32) {
-        ctx.fillStyle = (x / 32 + y / 32) % 2 === 0 ? '#969696' : '#7a7a7a';
+        ctx.fillStyle = (x / 32 + y / 32) % 2 === 0 ? '#989898' : '#7c7c7c';
         ctx.fillRect(x + 2, y + 2, 28, 28);
         ctx.strokeRect(x + 1, y + 1, 30, 30);
       }
@@ -205,9 +338,9 @@ function createProceduralBumpTex(mapId: MapId): THREE.CanvasTexture {
         ctx.strokeRect(x + 1, y + 1, 30, 30);
       }
     }
-    ctx.strokeStyle = '#c8c8c8';
+    ctx.strokeStyle = '#d4d4d4';
     ctx.lineWidth = 1.5;
-    for (let i = 0; i < 18; i++) {
+    for (let i = 0; i < 20; i++) {
       ctx.beginPath();
       const sx = (i * 59) % 256;
       const sy = (i * 97) % 256;
@@ -219,15 +352,19 @@ function createProceduralBumpTex(mapId: MapId): THREE.CanvasTexture {
 
   const bump = new THREE.CanvasTexture(c);
   bump.wrapS = bump.wrapT = THREE.RepeatWrapping;
+  bump.minFilter = THREE.LinearMipmapLinearFilter;
+  bump.magFilter = THREE.LinearFilter;
+  bump.generateMipmaps = true;
   bump.repeat.set(24, 24);
   return bump;
 }
 
 function createWindowFacadeTexture(accentHex: number, cols = 6, rows = 8): THREE.CanvasTexture {
   const c = document.createElement('canvas');
-  c.width = 256;
-  c.height = 512;
+  c.width = 512;
+  c.height = 1024;
   const ctx = c.getContext('2d')!;
+  ctx.scale(2, 2);
   const hexStr = '#' + accentHex.toString(16).padStart(6, '0');
 
   ctx.fillStyle = '#1e293b';
@@ -261,14 +398,17 @@ function createWindowFacadeTexture(accentHex: number, cols = 6, rows = 8): THREE
 
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
   return tex;
 }
 
 function createNeonBillboardTexture(label: string, bgHex: string, fgHex: string): THREE.CanvasTexture {
   const c = document.createElement('canvas');
-  c.width = 256;
-  c.height = 96;
+  c.width = 512;
+  c.height = 192;
   const ctx = c.getContext('2d')!;
+  ctx.scale(2, 2);
 
   ctx.fillStyle = bgHex;
   ctx.fillRect(0, 0, 256, 96);
@@ -284,14 +424,17 @@ function createNeonBillboardTexture(label: string, bgHex: string, fgHex: string)
 
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
   return tex;
 }
 
 function createAwningStripeTexture(colorHex: number): THREE.CanvasTexture {
   const c = document.createElement('canvas');
-  c.width = 128;
-  c.height = 64;
+  c.width = 256;
+  c.height = 128;
   const ctx = c.getContext('2d')!;
+  ctx.scale(2, 2);
   const hexStr = '#' + colorHex.toString(16).padStart(6, '0');
   for (let x = 0; x < 128; x += 16) {
     ctx.fillStyle = (x / 16) % 2 === 0 ? hexStr : '#f8fafc';
@@ -304,9 +447,10 @@ function createAwningStripeTexture(colorHex: number): THREE.CanvasTexture {
 
 function createCrackOverlayTexture(heavy: boolean): THREE.CanvasTexture {
   const c = document.createElement('canvas');
-  c.width = 256;
-  c.height = 256;
+  c.width = 512;
+  c.height = 512;
   const ctx = c.getContext('2d')!;
+  ctx.scale(2, 2);
   ctx.clearRect(0, 0, 256, 256);
 
   const strokes = heavy ? 11 : 5;
@@ -336,76 +480,7 @@ function createCrackOverlayTexture(heavy: boolean): THREE.CanvasTexture {
   return tex;
 }
 
-function createSkyDome(mapId: MapId): THREE.Mesh {
-  const geo = new THREE.SphereGeometry(240, 20, 12);
-  const pos = geo.attributes.position;
-  const colors = new Float32Array(pos.count * 3);
-
-  const topColor = new THREE.Color(
-    mapId === 'shibuya'
-      ? 0x38bdf8
-      : mapId === 'grassfield'
-      ? 0x0ea5e9
-      : mapId === 'meadow'
-      ? 0x1d4ed8
-      : mapId === 'maze'
-      ? 0x0f172a
-      : mapId === 'temple'
-      ? 0x451a03
-      : 0x090418
-  );
-  const midColor = new THREE.Color(
-    mapId === 'shibuya'
-      ? 0xbae6fd
-      : mapId === 'grassfield'
-      ? 0x7dd3fc
-      : mapId === 'meadow'
-      ? 0x38bdf8
-      : mapId === 'maze'
-      ? 0x1e293b
-      : mapId === 'temple'
-      ? 0xc2410c
-      : 0x3b0764
-  );
-  const horizonColor = new THREE.Color(
-    mapId === 'shibuya'
-      ? 0xf1f5f9
-      : mapId === 'grassfield'
-      ? 0xdcfce7
-      : mapId === 'meadow'
-      ? 0xfef3c7
-      : mapId === 'maze'
-      ? 0x475569
-      : mapId === 'temple'
-      ? 0xfdba74
-      : 0x6b21a8
-  );
-  const tmp = new THREE.Color();
-
-  for (let i = 0; i < pos.count; i++) {
-    const yNorm = THREE.MathUtils.clamp((pos.getY(i) + 25) / 250, 0, 1);
-    if (yNorm < 0.35) {
-      tmp.copy(horizonColor).lerp(midColor, yNorm / 0.35);
-    } else {
-      tmp.copy(midColor).lerp(topColor, (yNorm - 0.35) / 0.65);
-    }
-    colors[i * 3] = tmp.r;
-    colors[i * 3 + 1] = tmp.g;
-    colors[i * 3 + 2] = tmp.b;
-  }
-  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-
-  const mat = new THREE.MeshBasicMaterial({
-    vertexColors: true,
-    side: THREE.BackSide,
-    depthWrite: false,
-    fog: false,
-  });
-  const sky = new THREE.Mesh(geo, mat);
-  sky.castShadow = false;
-  sky.receiveShadow = false;
-  return sky;
-}
+// Custom anime GLSL sky dome is now handled cleanly by createAnimeSkyDome() in mapShaders.ts
 
 function safeMerge(geos: THREE.BufferGeometry[]): THREE.BufferGeometry | null {
   if (geos.length === 0) return null;
@@ -538,6 +613,16 @@ function buildObstacleVisual(
   const plinthHex =
     mapId === 'shibuya' ? 0x94a3b8 : mapId === 'temple' ? 0x451a03 : mapId === 'obsidian' ? 0x0f172a : 0x78716c;
 
+  // Grounded contact-AO base shadow ring/skirt beneath obstacle footprints
+  pushColoredGeo(
+    stdGeos,
+    new THREE.BoxGeometry(w * 1.12, 0.04, d * 1.12),
+    0x0f172a,
+    0,
+    0.02,
+    0
+  );
+
   if (variant === 'bus') {
     pushColoredGeo(stdGeos, new THREE.BoxGeometry(w * 0.96, Math.max(0.5, h - 0.34), d * 0.92), obs.colorHex, 0, 0.24 + (h - 0.34) * 0.5, 0);
     pushColoredGeo(stdGeos, new THREE.BoxGeometry(w * 0.98, 0.14, d * 0.94), obs.roofColorHex, 0, h - 0.07, 0);
@@ -571,19 +656,30 @@ function buildObstacleVisual(
     pushColoredGeo(stdGeos, new THREE.ConeGeometry(w * 0.36, h * 0.5, 6), obs.colorHex, 0, h * 0.75, 0);
     pushColoredGeo(basicGeos, new THREE.TorusGeometry(w * 0.38, 0.08, 6, 12), obs.roofColorHex, 0, h * 0.54, 0, Math.PI * 0.5, 0, 0);
   } else if (variant === 'stepPlatform' || variant === 'rooftop') {
-    pushColoredGeo(stdGeos, new THREE.BoxGeometry(w, h * 0.5, d), plinthHex, 0, h * 0.25, 0);
+    pushColoredGeo(stdGeos, new THREE.BoxGeometry(w * 1.04, h * 0.5, d * 1.04), plinthHex, 0, h * 0.25, 0);
     pushColoredGeo(stdGeos, new THREE.BoxGeometry(w * 0.92, h * 0.44, d * 0.92), obs.colorHex, 0, h * 0.72, 0);
-    pushColoredGeo(stdGeos, new THREE.BoxGeometry(w * 0.96, 0.14, d * 0.96), obs.roofColorHex, 0, h - 0.07, 0);
+    pushColoredGeo(stdGeos, new THREE.BoxGeometry(w * 0.98, 0.14, d * 0.98), obs.roofColorHex, 0, h - 0.07, 0);
+    pushColoredGeo(basicGeos, new THREE.BoxGeometry(w * 0.88, 0.06, d * 0.88), obs.roofColorHex, 0, h + 0.01, 0);
   } else if (variant === 'vending') {
     for (const vx of [-w * 0.24, w * 0.24]) {
       pushColoredGeo(stdGeos, new THREE.BoxGeometry(w * 0.44, h, d * 0.88), obs.colorHex, vx, h * 0.5, 0);
       pushColoredGeo(basicGeos, new THREE.BoxGeometry(w * 0.34, h * 0.52, d * 0.92), obs.roofColorHex, vx, h * 0.56, 0);
     }
   } else if (variant === 'maze_wall') {
-    pushColoredGeo(stdGeos, new THREE.BoxGeometry(w * 1.02, 0.34, d * 1.02), 0x0f172a, 0, 0.17, 0);
-    pushColoredGeo(stdGeos, new THREE.BoxGeometry(w, Math.max(0.6, h - 0.36), d), obs.colorHex, 0, 0.34 + (h - 0.36) * 0.5, 0);
-    pushColoredGeo(basicGeos, new THREE.BoxGeometry(w * 0.96, 0.12, d * 0.96), obs.roofColorHex, 0, h - 0.06, 0);
-    pushColoredGeo(basicGeos, new THREE.BoxGeometry(w * 1.01, 0.14, d * 1.01), obs.roofColorHex, 0, h * 0.52, 0);
+    // Rich engraved arcane ruin wall: stepped dark plinth + fluted wall pillars + luminous rune strip + cornice cap
+    pushColoredGeo(stdGeos, new THREE.BoxGeometry(w * 1.05, 0.42, d * 1.05), 0x0f172a, 0, 0.21, 0);
+    pushColoredGeo(stdGeos, new THREE.BoxGeometry(w * 0.98, Math.max(0.6, h - 0.62), d * 0.98), obs.colorHex, 0, 0.42 + (h - 0.62) * 0.5, 0);
+    pushColoredGeo(stdGeos, new THREE.BoxGeometry(w * 1.04, 0.24, d * 1.04), 0x1e293b, 0, h - 0.12, 0);
+    pushColoredGeo(basicGeos, new THREE.BoxGeometry(w * 0.96, 0.1, d * 0.96), obs.roofColorHex, 0, h + 0.02, 0);
+    pushColoredGeo(basicGeos, new THREE.BoxGeometry(w * 1.01, 0.12, d * 1.01), obs.roofColorHex, 0, h * 0.52, 0);
+    // Corner pilasters & glowing rune lantern caps at both ends
+    const alongX = w >= d;
+    for (const endSign of [-1, 1]) {
+      const px = alongX ? endSign * (w * 0.46) : 0;
+      const pz = alongX ? 0 : endSign * (d * 0.46);
+      pushColoredGeo(stdGeos, new THREE.BoxGeometry(0.46, h + 0.18, 0.46), 0x1e293b, px, (h + 0.18) * 0.5, pz);
+      pushColoredGeo(basicGeos, new THREE.OctahedronGeometry(0.24, 0), obs.roofColorHex, px, h + 0.34, pz);
+    }
   } else if (variant === 'crate' || variant === 'barricade') {
     pushColoredGeo(stdGeos, new THREE.BoxGeometry(w * 0.96, h - 0.1, d * 0.96), obs.colorHex, 0, (h - 0.1) * 0.5, 0);
     pushColoredGeo(stdGeos, new THREE.BoxGeometry(w, 0.12, d), obs.roofColorHex, 0, h - 0.06, 0);
@@ -766,6 +862,7 @@ function buildObstacleVisual(
 export interface BuiltMapScene {
   group: THREE.Group;
   update: (dt: number, elapsed: number) => void;
+  setStormAmount: (stormAmt: number) => void;
   syncObstacles: (obstacles: ObstacleState[] | undefined, vfx?: VFXManager | null) => void;
   syncBuildingRoofCutaway: (localX: number, localRelY: number, localZ: number, dt: number) => void;
   syncFrozenWater: (zones?: FrozenWaterZone[]) => void;
@@ -779,27 +876,26 @@ export function buildArenaMap(
   quality?: MapQualityOptions
 ): BuiltMapScene {
   const spec = MAP_BY_ID[mapId];
-  scene.background = new THREE.Color(spec.skyHex);
-  scene.fog = new THREE.FogExp2(
-    spec.fogHex,
-    mapId === 'shibuya' || mapId === 'grassfield' ? 0.004 : mapId === 'meadow' ? 0.0058 : 0.0072
-  );
+  const profile = MAP_VISUAL_PROFILES[mapId];
+  scene.background = new THREE.Color(profile.skyHorizonHex);
+  scene.fog = new THREE.FogExp2(profile.fogHex, profile.fogDensity);
 
   const group = new THREE.Group();
   scene.add(group);
   const extraTextures: THREE.Texture[] = [];
 
-  const groundTexSize = quality?.groundTexSize ?? 512;
-  const terrainSegments = Math.max(84, quality?.terrainSegments ?? 96);
+  const groundTexSize = quality?.groundTexSize ?? 768;
+  const terrainSegments = Math.max(48, quality?.terrainSegments ?? 64);
   const enableBumpMap = quality?.enableBumpMap ?? true;
   const targetMoteCount = quality?.moteCount ?? 52;
 
-  // 1-draw-call atmospheric sky dome
-  group.add(createSkyDome(mapId));
+  // 1-draw-call custom GLSL atmospheric anime sky dome
+  const skyDome = createAnimeSkyDome(profile);
+  group.add(skyDome.mesh);
 
   const groundTex = createProceduralGroundTex(mapId, groundTexSize);
   groundTex.anisotropy = maxAniso;
-  const bumpTex = enableBumpMap ? createProceduralBumpTex(mapId) : null;
+  const bumpTex = enableBumpMap ? createProceduralBumpTex(mapId, groundTexSize) : null;
   if (bumpTex) {
     bumpTex.anisotropy = maxAniso;
   }
@@ -817,12 +913,15 @@ export function buildArenaMap(
     ...(bumpTex
       ? {
           bumpMap: bumpTex,
-          bumpScale: mapId === 'shibuya' || mapId === 'grassfield' ? 0.03 : mapId === 'meadow' ? 0.045 : 0.065,
+          bumpScale: mapId === 'shibuya' || mapId === 'grassfield' ? 0.032 : mapId === 'meadow' ? 0.048 : 0.068,
         }
       : {}),
-    roughness: mapId === 'obsidian' ? 0.62 : mapId === 'shibuya' || mapId === 'grassfield' ? 0.8 : 0.84,
-    metalness: mapId === 'obsidian' ? 0.25 : 0.05,
+    roughness: mapId === 'obsidian' ? 0.58 : mapId === 'shibuya' ? 0.72 : mapId === 'grassfield' ? 0.84 : 0.8,
+    metalness: mapId === 'obsidian' ? 0.28 : mapId === 'shibuya' ? 0.1 : 0.04,
   });
+  // Note: Do NOT apply Fresnel rim lighting to the flat terrain plane;
+  // on a flat ground mesh, (1 - NdotV) projects a giant camera-centered grey circle
+  // that follows the player around the arena. Keep cel-rim strictly on 3D structures.
   const terrain = new THREE.Mesh(terrainGeo, terrainMat);
   terrain.receiveShadow = false;
   terrain.castShadow = false;
@@ -926,8 +1025,8 @@ export function buildArenaMap(
     const sidewalkMesh = new THREE.Mesh(
       sidewalkGeo,
       new THREE.MeshStandardMaterial({
-        color: 0xe2e8f0,
-        roughness: 0.85,
+        color: 0xcbd5e1,
+        roughness: 0.84,
         polygonOffset: true,
         polygonOffsetFactor: -1,
       })
@@ -1158,30 +1257,134 @@ export function buildArenaMap(
 
     // Distant Mountain / Spire / Cliff Silhouettes beyond expanded border (1 merged static draw call)
     const silhouetteGeos: THREE.BufferGeometry[] = [];
-    const silCount = 24;
+    const silCount = 28;
     for (let i = 0; i < silCount; i++) {
       const ang = (i / silCount) * Math.PI * 2 + 0.14;
-      const dist = 94 + (i % 3) * 14;
-      const h = 24 + (i % 4) * 9;
+      const dist = 92 + (i % 3) * 14;
+      const h = mapId === 'obsidian' ? 28 + (i % 4) * 10 : 25 + (i % 4) * 9;
       const peak =
         mapId === 'obsidian'
-          ? new THREE.CylinderGeometry(2.2, 6.8, h, 5)
-          : new THREE.ConeGeometry(10 + (i % 4) * 3.5, h, 5);
+          ? new THREE.CylinderGeometry(2.4, 7.6, h, 5)
+          : mapId === 'maze'
+          ? new THREE.CylinderGeometry(1.1, 5.2, h + 6, 4)
+          : new THREE.ConeGeometry(11 + (i % 4) * 3.8, h, 5);
       peak.translate(Math.cos(ang) * dist, h * 0.42, Math.sin(ang) * dist);
       silhouetteGeos.push(peak);
     }
     const mergedSilhouette = safeMerge(silhouetteGeos);
     if (mergedSilhouette) {
-      const silMesh = new THREE.Mesh(
-        mergedSilhouette,
-        new THREE.MeshStandardMaterial({
-          color: mapId === 'meadow' ? 0x334155 : mapId === 'temple' ? 0x451a2b : 0x0f172a,
-          roughness: 0.92,
-        })
-      );
+      const silMat = new THREE.MeshStandardMaterial({
+        color:
+          mapId === 'meadow'
+            ? 0x9a8462
+            : mapId === 'temple'
+            ? 0x4c1d4b
+            : mapId === 'maze'
+            ? 0x1e293b
+            : 0x1e162e,
+        roughness: 0.9,
+      });
+      applyAnimeCelRim(silMat, profile.celRimHex, profile.celRimStrength * 0.8);
+      const silMesh = new THREE.Mesh(mergedSilhouette, silMat);
       silMesh.castShadow = false;
       silMesh.receiveShadow = false;
       group.add(silMesh);
+    }
+  } else if (mapId === 'grassfield') {
+    // Emerald Grassfield: Playable interior stays 100% obstacle-free!
+    // Rich outer anime countryside hills, stylized 3-part trees, rustic fence & wind-swaying perimeter grass
+    const hillCount = 24;
+    const hillGeo = new THREE.SphereGeometry(12, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.5);
+    const hillInst = new THREE.InstancedMesh(
+      hillGeo,
+      new THREE.MeshStandardMaterial({ color: 0x3b8c2b, roughness: 0.88 }),
+      hillCount
+    );
+    const hDummy = new THREE.Object3D();
+    const hillCols = [0x3b8c2b, 0x46a035, 0x2f7d22];
+    const hTmpCol = new THREE.Color();
+    for (let i = 0; i < hillCount; i++) {
+      const ang = (i / hillCount) * Math.PI * 2 + 0.11;
+      const dist = spec.arenaRadius + 24 + (i % 3) * 14;
+      hDummy.position.set(Math.cos(ang) * dist, -0.4, Math.sin(ang) * dist);
+      hDummy.rotation.set(0, ang, 0);
+      hDummy.scale.set(1.1 + (i % 3) * 0.4, 0.38 + (i % 4) * 0.14, 1.0 + (i % 2) * 0.35);
+      hDummy.updateMatrix();
+      hillInst.setMatrixAt(i, hDummy.matrix);
+      hillInst.setColorAt(i, hTmpCol.setHex(hillCols[i % hillCols.length]));
+    }
+    hillInst.instanceMatrix.needsUpdate = true;
+    if (hillInst.instanceColor) hillInst.instanceColor.needsUpdate = true;
+    group.add(hillInst);
+
+    // Stylized anime broadleaf trees outside the arena rim (InstancedMesh trunks + dual-puff crowns)
+    const gfTreeCount = 28;
+    const gfTrunkGeo = new THREE.CylinderGeometry(0.28, 0.46, 3.8, 7);
+    gfTrunkGeo.translate(0, 1.9, 0);
+    const gfTrunkInst = new THREE.InstancedMesh(
+      gfTrunkGeo,
+      new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.88 }),
+      gfTreeCount
+    );
+    const gfCrownGeo = new THREE.IcosahedronGeometry(2.35, 1);
+    gfCrownGeo.translate(0, 4.6, 0);
+    const gfCrownMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.72 });
+    applyAnimeCelRim(gfCrownMat, 0xd9f99d, 0.32);
+    const gfCrownInst = new THREE.InstancedMesh(gfCrownGeo, gfCrownMat, gfTreeCount);
+    const tLeafCols = [0x22c55e, 0x4ade80, 0x16a34a, 0x84cc16];
+    for (let i = 0; i < gfTreeCount; i++) {
+      const ang = (i / gfTreeCount) * Math.PI * 2 + 0.08;
+      const dist = spec.arenaRadius + 8.5 + (i % 4) * 5.2;
+      const sc = 0.88 + (i % 3) * 0.22;
+      hDummy.position.set(Math.cos(ang) * dist, 0, Math.sin(ang) * dist);
+      hDummy.rotation.set(0, ang, 0);
+      hDummy.scale.setScalar(sc);
+      hDummy.updateMatrix();
+      gfTrunkInst.setMatrixAt(i, hDummy.matrix);
+      gfCrownInst.setMatrixAt(i, hDummy.matrix);
+      gfCrownInst.setColorAt(i, hTmpCol.setHex(tLeafCols[i % tLeafCols.length]));
+    }
+    gfTrunkInst.instanceMatrix.needsUpdate = true;
+    gfCrownInst.instanceMatrix.needsUpdate = true;
+    if (gfCrownInst.instanceColor) gfCrownInst.instanceColor.needsUpdate = true;
+    group.add(gfTrunkInst, gfCrownInst);
+
+    // Rustic wooden fence posts & sunlit outer grass tufts ringing the arena boundary
+    const postCount = 48;
+    const postGeo = new THREE.BoxGeometry(0.26, 1.25, 0.26);
+    postGeo.translate(0, 0.625, 0);
+    const postInst = new THREE.InstancedMesh(
+      postGeo,
+      new THREE.MeshStandardMaterial({ color: 0x92400e, roughness: 0.86 }),
+      postCount
+    );
+    for (let i = 0; i < postCount; i++) {
+      const ang = (i / postCount) * Math.PI * 2;
+      const r = spec.arenaRadius + 2.4;
+      hDummy.position.set(Math.cos(ang) * r, 0, Math.sin(ang) * r);
+      hDummy.rotation.set(0, -ang, 0);
+      hDummy.scale.setScalar(1);
+      hDummy.updateMatrix();
+      postInst.setMatrixAt(i, hDummy.matrix);
+    }
+    postInst.instanceMatrix.needsUpdate = true;
+    group.add(postInst);
+
+    // Distant anime blue-green mountain range beyond the rolling meadow
+    const gfSilGeos: THREE.BufferGeometry[] = [];
+    for (let i = 0; i < 20; i++) {
+      const ang = (i / 20) * Math.PI * 2 + 0.15;
+      const dist = 112 + (i % 3) * 14;
+      const h = 24 + (i % 4) * 8;
+      const peak = new THREE.ConeGeometry(16 + (i % 3) * 5, h, 6);
+      peak.translate(Math.cos(ang) * dist, h * 0.42, Math.sin(ang) * dist);
+      gfSilGeos.push(peak);
+    }
+    const mergedGfSil = safeMerge(gfSilGeos);
+    if (mergedGfSil) {
+      const silMat = new THREE.MeshStandardMaterial({ color: 0x5b8c7a, roughness: 0.9 });
+      applyAnimeCelRim(silMat, 0xbef264, 0.22);
+      group.add(new THREE.Mesh(mergedGfSil, silMat));
     }
   }
 
@@ -1596,9 +1799,10 @@ export function buildArenaMap(
 
   const sharedStdObsMat = new THREE.MeshStandardMaterial({
     vertexColors: true,
-    roughness: 0.68,
-    metalness: 0.16,
+    roughness: mapId === 'obsidian' ? 0.56 : 0.64,
+    metalness: mapId === 'shibuya' ? 0.22 : 0.14,
   });
+  applyAnimeCelRim(sharedStdObsMat, profile.celRimHex, profile.celRimStrength * 1.15);
   const sharedBasicObsMat = new THREE.MeshBasicMaterial({
     vertexColors: true,
   });
@@ -1646,14 +1850,17 @@ export function buildArenaMap(
     });
   };
 
-  const initialObstacles = getMapObstacles(mapId);
-  rebuildObstacles(initialObstacles);
-  let currentLayoutSig = computeObstacleLayoutSignature(initialObstacles);
+    const initialObstacles = getMapObstacles(mapId);
+    rebuildObstacles(initialObstacles);
+    for (const tex of extraTextures) {
+      tex.anisotropy = maxAniso;
+    }
+    let currentLayoutSig = computeObstacleLayoutSignature(initialObstacles);
 
   // Multi-Biome Interactive Terrain Zones (Water, Lava, Tall Grass/Bamboo, Steam Vents)
   const terrainZones = MAP_TERRAIN_ZONES[mapId] ?? [];
-  const waterMats: THREE.MeshStandardMaterial[] = [];
-  const lavaMats: THREE.MeshBasicMaterial[] = [];
+  const waterMats: THREE.ShaderMaterial[] = [];
+  const lavaMats: THREE.ShaderMaterial[] = [];
   const grassBladeGroups: Array<{ group: THREE.Group; phase: number }> = [];
   const steamClouds: Array<{ rings: THREE.Mesh[]; baseY: number; radius: number; phase: number }> = [];
 
@@ -1666,27 +1873,23 @@ export function buildArenaMap(
           ? new THREE.CircleGeometry((zSpec.radius ?? 4) * 0.96, 36)
           : new THREE.PlaneGeometry((zSpec.halfW ?? 4) * 1.94, (zSpec.halfD ?? 2) * 1.94);
       waterGeo.rotateX(-Math.PI * 0.5);
-      const wMat = new THREE.MeshStandardMaterial({
-        color: mapId === 'shibuya' ? 0x0ea5e9 : mapId === 'temple' ? 0x06b6d4 : 0x22d3ee,
-        emissive: 0x0284c7,
-        emissiveIntensity: 0.3,
-        roughness: 0.14,
-        metalness: 0.55,
-        polygonOffset: true,
-        polygonOffsetFactor: -1,
-      });
+      const wMat = createAnimeWaterMaterial(
+        mapId === 'shibuya' ? 0x38bdf8 : mapId === 'temple' ? 0x2dd4bf : 0x38bdf8,
+        mapId === 'shibuya' ? 0x0369a1 : mapId === 'temple' ? 0x0f766e : 0x0284c7,
+        0xe0f2fe
+      );
       const wMesh = new THREE.Mesh(waterGeo, wMat);
       wMesh.position.set(zSpec.x, surfaceY, zSpec.z);
       wMesh.renderOrder = 2;
       group.add(wMesh);
       waterMats.push(wMat);
 
-      // Solid crisp water ripple rings
+      // Solid crisp anime ripple rings
       const rippleR = zSpec.shape === 'circle' ? (zSpec.radius ?? 4) * 0.56 : Math.min(zSpec.halfW ?? 4, zSpec.halfD ?? 2) * 0.72;
-      const ripGeo = new THREE.RingGeometry(rippleR * 0.78, rippleR * 0.92, 28);
+      const ripGeo = new THREE.RingGeometry(rippleR * 0.78, rippleR * 0.9, 28);
       ripGeo.rotateX(-Math.PI * 0.5);
       const ripMat = new THREE.MeshBasicMaterial({
-        color: 0xe0f2fe,
+        color: 0xf0f9ff,
         side: THREE.DoubleSide,
       });
       const ripMesh = new THREE.Mesh(ripGeo, ripMat);
@@ -1697,36 +1900,88 @@ export function buildArenaMap(
         ripMesh.scale.setScalar(wave);
       });
     } else if (zSpec.kind === 'lava') {
-      const surfaceY = (zSpec.floorOffsetY ?? -0.32) + 0.16;
+      const surfaceY = Math.max(0.06, (zSpec.floorOffsetY ?? -0.32) + 0.38);
       const lavaGeo =
         zSpec.shape === 'circle'
-          ? new THREE.CircleGeometry((zSpec.radius ?? 3.8) * 0.95, 28)
+          ? new THREE.CircleGeometry((zSpec.radius ?? 3.8) * 0.96, 32)
           : new THREE.PlaneGeometry((zSpec.halfW ?? 6) * 1.94, (zSpec.halfD ?? 2.5) * 1.94);
       lavaGeo.rotateX(-Math.PI * 0.5);
-      const lMat = new THREE.MeshBasicMaterial({
-        color: 0xf97316,
-      });
+      const lMat = createAnimeLavaMaterial(0x7c2d12, 0xff4500, 0xfef08a);
       const lMesh = new THREE.Mesh(lavaGeo, lMat);
       lMesh.position.set(zSpec.x, surfaceY, zSpec.z);
-      lMesh.renderOrder = 2;
+      lMesh.renderOrder = 3;
       group.add(lMesh);
       lavaMats.push(lMat);
 
-      // Solid incandescent lava core
-      const coreGeo =
+      // Glowing ember shoreline rim so every lava basin pops against dark basalt
+      const rimGeo =
         zSpec.shape === 'circle'
-          ? new THREE.CircleGeometry((zSpec.radius ?? 3.8) * 0.56, 20)
-          : new THREE.PlaneGeometry((zSpec.halfW ?? 6) * 1.35, (zSpec.halfD ?? 2.5) * 1.12);
-      coreGeo.rotateX(-Math.PI * 0.5);
-      const coreMat = new THREE.MeshBasicMaterial({
-        color: 0xfef08a,
+          ? new THREE.RingGeometry((zSpec.radius ?? 3.8) * 0.92, (zSpec.radius ?? 3.8) * 1.04, 32)
+          : (() => {
+              const rw = (zSpec.halfW ?? 6) * 2.0;
+              const rd = (zSpec.halfD ?? 2.5) * 2.0;
+              const outer = new THREE.Shape();
+              outer.moveTo(-rw * 0.5 - 0.25, -rd * 0.5 - 0.25);
+              outer.lineTo(rw * 0.5 + 0.25, -rd * 0.5 - 0.25);
+              outer.lineTo(rw * 0.5 + 0.25, rd * 0.5 + 0.25);
+              outer.lineTo(-rw * 0.5 - 0.25, rd * 0.5 + 0.25);
+              outer.closePath();
+              const hole = new THREE.Path();
+              hole.moveTo(-rw * 0.5 + 0.15, -rd * 0.5 + 0.15);
+              hole.lineTo(rw * 0.5 - 0.15, -rd * 0.5 + 0.15);
+              hole.lineTo(rw * 0.5 - 0.15, rd * 0.5 - 0.15);
+              hole.lineTo(-rw * 0.5 + 0.15, rd * 0.5 - 0.15);
+              hole.closePath();
+              outer.holes.push(hole);
+              return new THREE.ShapeGeometry(outer);
+            })();
+      rimGeo.rotateX(-Math.PI * 0.5);
+      const rimMat = new THREE.MeshBasicMaterial({
+        color: 0xfb923c,
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
       });
-      const coreMesh = new THREE.Mesh(coreGeo, coreMat);
-      coreMesh.position.set(zSpec.x, surfaceY + 0.02, zSpec.z);
-      group.add(coreMesh);
+      const rimMesh = new THREE.Mesh(rimGeo, rimMat);
+      rimMesh.position.set(zSpec.x, surfaceY + 0.012, zSpec.z);
+      rimMesh.renderOrder = 4;
+      group.add(rimMesh);
+
+      // Rising glowing magma embers / bubbles above each lava zone
+      const emberGroup = new THREE.Group();
+      emberGroup.position.set(zSpec.x, surfaceY, zSpec.z);
+      const emberNodes: { mesh: THREE.Mesh; ox: number; oz: number; speed: number; phase: number }[] = [];
+      const emberGeo = new THREE.OctahedronGeometry(0.16, 0);
+      const emberMat = new THREE.MeshBasicMaterial({ color: 0xfde047 });
+      const count = 4;
+      for (let e = 0; e < count; e++) {
+        const em = new THREE.Mesh(emberGeo, emberMat);
+        const ang = (e / count) * Math.PI * 2 + zi;
+        const spreadX = zSpec.shape === 'circle' ? Math.cos(ang) * (zSpec.radius ?? 3.8) * 0.48 : ((e % 2 === 0 ? -1 : 1) * (zSpec.halfW ?? 4) * 0.45);
+        const spreadZ = zSpec.shape === 'circle' ? Math.sin(ang) * (zSpec.radius ?? 3.8) * 0.48 : ((e < 2 ? -1 : 1) * (zSpec.halfD ?? 2) * 0.35);
+        emberGroup.add(em);
+        emberNodes.push({
+          mesh: em,
+          ox: spreadX,
+          oz: spreadZ,
+          speed: 0.55 + e * 0.12,
+          phase: e * 0.27 + zi * 0.4,
+        });
+      }
+      group.add(emberGroup);
       animatedMeshes.push((_dt, elapsed) => {
-        const s = 0.92 + 0.08 * Math.sin(elapsed * 4.4 + zi * 1.9);
-        coreMesh.scale.setScalar(s);
+        for (let i = 0; i < emberNodes.length; i++) {
+          const n = emberNodes[i];
+          const cyc = (elapsed * n.speed + n.phase) % 1;
+          n.mesh.position.set(
+            n.ox + Math.sin(elapsed * 2.4 + n.phase * 6) * 0.25,
+            0.08 + cyc * 1.35,
+            n.oz + Math.cos(elapsed * 2.1 + n.phase * 6) * 0.25
+          );
+          const sc = (1 - cyc) * 1.15;
+          n.mesh.scale.setScalar(Math.max(0.05, sc));
+          n.mesh.rotation.y = elapsed * 2.5 + i;
+        }
       });
     } else if (zSpec.kind === 'grass') {
       const r = zSpec.radius ?? 3.2;
@@ -1811,10 +2066,10 @@ export function buildArenaMap(
   if (waterMats.length > 0 || lavaMats.length > 0 || grassBladeGroups.length > 0 || steamClouds.length > 0) {
     animatedMeshes.push((_dt, elapsed) => {
       for (let i = 0; i < waterMats.length; i++) {
-        waterMats[i].emissiveIntensity = 0.24 + 0.1 * Math.sin(elapsed * 2.5 + i);
+        waterMats[i].uniforms.uTime.value = elapsed + i * 0.7;
       }
       for (let i = 0; i < lavaMats.length; i++) {
-        lavaMats[i].color.setHex(Math.sin(elapsed * 3.8 + i * 1.2) > 0 ? 0xf97316 : 0xea580c);
+        lavaMats[i].uniforms.uTime.value = elapsed + i * 1.1;
       }
       for (const gb of grassBladeGroups) {
         gb.group.rotation.z = Math.sin(elapsed * 2.1 + gb.phase) * 0.045;
@@ -2401,45 +2656,84 @@ export function buildArenaMap(
     }
   });
 
-  // Ambient drifting atmospheric motes (single InstancedMesh draw call, zero-GC updates)
+  // Biome-Specific 60 FPS Instanced Weather (zero per-frame allocations)
   const moteCount = Math.max(8, targetMoteCount);
-  const moteGeo = new THREE.OctahedronGeometry(0.13, 0);
-  const moteColor =
-    mapId === 'shibuya' || mapId === 'maze'
-      ? 0x38bdf8
-      : mapId === 'grassfield'
-      ? 0x86efac
-      : mapId === 'meadow'
-      ? 0xfef08a
-      : mapId === 'temple'
-      ? 0xfb923c
-      : 0xc084fc;
+  const weatherKind = profile.weatherKind;
+  const moteGeo =
+    weatherKind === 'rain_mist'
+      ? new THREE.BoxGeometry(0.045, 0.75, 0.045)
+      : weatherKind === 'sakura_embers'
+      ? new THREE.PlaneGeometry(0.26, 0.18)
+      : weatherKind === 'volcano_ash'
+      ? new THREE.OctahedronGeometry(0.14, 0)
+      : weatherKind === 'meadow_seeds'
+      ? new THREE.OctahedronGeometry(0.12, 0)
+      : weatherKind === 'arcane_sparks'
+      ? new THREE.OctahedronGeometry(0.15, 0)
+      : new THREE.BoxGeometry(0.24, 0.04, 0.18);
+
   const moteMat = new THREE.MeshBasicMaterial({
-    color: moteColor,
+    color: 0xffffff,
+    side: THREE.DoubleSide,
   });
   const moteInst = new THREE.InstancedMesh(moteGeo, moteMat, moteCount);
   moteInst.frustumCulled = false;
-  const moteSeeds = Array.from({ length: moteCount }, (_, i) => ({
-    angle: (i / moteCount) * Math.PI * 2,
-    radius: 8.5 + (i % 9) * 3.2,
-    baseY: 0.9 + (i % 5) * 1.2,
-    speed: (i % 2 === 0 ? 1 : -1) * (0.12 + (i % 4) * 0.045),
-    bobSpeed: 1.4 + (i % 3) * 0.6,
-    scale: 0.65 + (i % 4) * 0.22,
-  }));
+  const moteSeeds = createWeatherParticleSeeds(mapId, moteCount);
   const moteDummy = new THREE.Object3D();
+  const wColPrimary = new THREE.Color(profile.weatherPrimaryHex);
+  const wColSecondary = new THREE.Color(profile.weatherSecondaryHex);
+  for (let i = 0; i < moteCount; i++) {
+    moteInst.setColorAt(i, moteSeeds[i].variant === 1 ? wColSecondary : wColPrimary);
+  }
+  if (moteInst.instanceColor) moteInst.instanceColor.needsUpdate = true;
   group.add(moteInst);
+
   animatedMeshes.push((_dt, elapsed) => {
+    skyDome.setTime(elapsed);
     for (let i = 0; i < moteCount; i++) {
       const s = moteSeeds[i];
       const a = s.angle + elapsed * s.speed;
+      let y = s.baseY;
+      let rx = elapsed * 1.1 + s.phase;
+      let ry = elapsed * 0.8;
+      let rz = 0;
+
+      if (weatherKind === 'rain_mist') {
+        // Slanted fast neon city rain streaks
+        const cycle = (elapsed * s.driftRate + s.phase) % 10.5;
+        y = 11.5 - cycle;
+        rx = 0.14;
+        ry = 0;
+        rz = 0.18;
+      } else if (weatherKind === 'sakura_embers') {
+        // Gentle spiralling falling sakura blossoms
+        const cycle = (elapsed * s.driftRate + s.phase) % 9.5;
+        y = 10.2 - cycle;
+        rx = Math.sin(elapsed * 2.2 + s.phase) * 0.9;
+        ry = elapsed * 1.8 + s.phase;
+        rz = Math.cos(elapsed * 1.9 + s.phase) * 0.7;
+      } else if (weatherKind === 'volcano_ash') {
+        // Rising incandescent volcanic embers
+        const cycle = (elapsed * s.driftRate + s.phase) % 9.0;
+        y = 0.5 + cycle;
+      } else if (weatherKind === 'meadow_seeds') {
+        // Floating sunlit dandelion seeds swaying across the lawn
+        y = s.baseY + Math.sin(elapsed * s.bobSpeed + s.phase) * 0.85;
+      } else {
+        // Dust/leaves or rising arcane sparks
+        y = s.baseY + Math.sin(elapsed * s.bobSpeed + s.phase) * 0.65;
+      }
+
       moteDummy.position.set(
         Math.cos(a) * s.radius,
-        s.baseY + Math.sin(elapsed * s.bobSpeed + i) * 0.45,
+        y,
         Math.sin(a) * s.radius
       );
-      moteDummy.rotation.set(elapsed * 1.1 + i, elapsed * 0.8, 0);
-      const pulse = s.scale * (0.75 + 0.3 * Math.sin(elapsed * 3.0 + i * 1.3));
+      moteDummy.rotation.set(rx, ry, rz);
+      const pulse =
+        weatherKind === 'rain_mist'
+          ? s.scale
+          : s.scale * (0.78 + 0.25 * Math.sin(elapsed * 2.8 + s.phase));
       moteDummy.scale.setScalar(pulse);
       moteDummy.updateMatrix();
       moteInst.setMatrixAt(i, moteDummy.matrix);
@@ -2451,6 +2745,9 @@ export function buildArenaMap(
     group,
     update: (dt, elapsed) => {
       for (const fn of animatedMeshes) fn(dt, elapsed);
+    },
+    setStormAmount: (stormAmt: number) => {
+      skyDome.setStormAmount(stormAmt);
     },
     syncObstacles: (obstacles, vfx) => {
       if (!obstacles || obstacles.length === 0) return;

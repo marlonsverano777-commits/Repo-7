@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AWAKENING_CONFIG } from '../shared/awakeningConfig.ts';
 import type { AwakeningCutsceneState } from '../shared/gameData.ts';
+import { resolveSkinVfxPalette } from '../shared/skinVfxPalettes.ts';
 import { renderCutscenePortrait } from '../game/cutscenePortraitRenderer.ts';
 
 interface CutsceneOverlayProps {
@@ -112,9 +113,10 @@ export const CutsceneOverlay: React.FC<CutsceneOverlayProps> = ({
   const p1SharePct = Math.max(6, Math.min(94, 50 - cutscene.clashBalance * 44));
   const p2SharePct = 100 - p1SharePct;
 
-  const p1Color = kit1.auraPrimaryCss;
-  const p2Color =
-    cutscene.p1FighterId === cutscene.p2FighterId ? '#fb7185' : kit2.auraPrimaryCss;
+  const p1Pal = resolveSkinVfxPalette(cutscene.p1FighterId, cutscene.p1SkinId);
+  const p2Pal = resolveSkinVfxPalette(cutscene.p2FighterId, cutscene.p2SkinId);
+  const p1Color = p1Pal.primaryCss;
+  const p2Color = p1Pal.primaryCss === p2Pal.primaryCss ? '#fb7185' : p2Pal.primaryCss;
 
   return (
     <div
@@ -214,7 +216,7 @@ export const CutsceneOverlay: React.FC<CutsceneOverlayProps> = ({
               <div className="mt-3 inline-flex items-center gap-2 self-start bg-slate-950/90 text-sky-200 border-2 border-white px-3 py-1 rounded text-xs sm:text-sm font-display font-bold uppercase tracking-widest">
                 <span
                   className="w-2.5 h-2.5 rounded-full"
-                  style={{ backgroundColor: kit1.auraPrimaryCss }}
+                  style={{ backgroundColor: p1Color }}
                 />
                 {cutscene.p1Name} · {kit1.awakenedTitle}
               </div>

@@ -1,16 +1,15 @@
 import * as THREE from 'three';
 
-export const ADDITIVE_OPACITY_MIN = 0.36;
-export const ADDITIVE_OPACITY_MAX = 0.86;
+export const ADDITIVE_OPACITY_MIN = 0.80;
+export const ADDITIVE_OPACITY_MAX = 0.92;
 
 /**
- * Enforces balanced additive blending intensity limits [0.36 .. 0.86] for crisp non-transparent VFX.
- * Allows subtle lower opacities (down to 0.18) for passive shields, barriers, and ground telegraphs
- * when `allowLower` is set, while preventing multi-layer whiteout stacking.
+ * Enforces bold 80-92% VFX intensity limits for crisp, non-washed-out combat visuals.
+ * Ground fills/telegraphs when `allowLower` is set stay at a clearly visible minimum (0.56).
  */
 export function clampAdditiveOpacity(opacity: number, allowLower = false): number {
   if (!Number.isFinite(opacity)) return ADDITIVE_OPACITY_MIN;
-  const low = allowLower ? 0.18 : ADDITIVE_OPACITY_MIN;
+  const low = allowLower ? 0.56 : ADDITIVE_OPACITY_MIN;
   return Math.max(low, Math.min(ADDITIVE_OPACITY_MAX, opacity));
 }
 
@@ -103,9 +102,9 @@ export function createVFXTextureAtlas(): VFXTextureAtlas {
   if (coreCtx) {
     const rad = coreCtx.createRadialGradient(64, 64, 1, 64, 64, 62);
     rad.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
-    rad.addColorStop(0.20, 'rgba(255, 255, 255, 0.96)');
-    rad.addColorStop(0.45, 'rgba(255, 255, 255, 0.56)');
-    rad.addColorStop(0.74, 'rgba(255, 255, 255, 0.18)');
+    rad.addColorStop(0.36, 'rgba(255, 255, 255, 0.96)');
+    rad.addColorStop(0.64, 'rgba(255, 255, 255, 0.74)');
+    rad.addColorStop(0.86, 'rgba(255, 255, 255, 0.32)');
     rad.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
     coreCtx.fillStyle = rad;
     coreCtx.fillRect(0, 0, 128, 128);
@@ -134,14 +133,14 @@ export function createVFXTextureAtlas(): VFXTextureAtlas {
         const smoothEdge = falloff * falloff * (3 - 2 * falloff);
         const n = periodicFbm(x / 160, y / 160, 4, 4, 17);
         const nDetail = periodicFbm(x / 160, y / 160, 8, 3, 53);
-        const billow = Math.min(1, Math.max(0, smoothEdge * (0.42 + n * 0.65 + nDetail * 0.25)));
+        const billow = Math.min(1, Math.max(0, smoothEdge * (0.72 + n * 0.48 + nDetail * 0.22)));
         const topLight = Math.max(0, -dy * 0.16);
-        const shade = Math.round(Math.min(255, 138 + n * 78 + nDetail * 28 + topLight * 55));
+        const shade = Math.round(Math.min(255, 152 + n * 74 + nDetail * 24 + topLight * 50));
         const idx = (y * 160 + x) * 4;
         data[idx] = shade;
         data[idx + 1] = shade;
         data[idx + 2] = shade;
-        data[idx + 3] = Math.round(billow * 245);
+        data[idx + 3] = Math.round(billow * 252);
       }
     }
     smokeCtx.putImageData(img, 0, 0);
@@ -167,9 +166,9 @@ export function createVFXTextureAtlas(): VFXTextureAtlas {
         const warpY = periodicFbm(u, v, 4, 3, 19);
         const n1 = periodicFbm(u + warpX * 0.24, v + warpY * 0.24, 6, 4, 41);
         const ridge = 1 - Math.abs(n1 * 2 - 1);
-        const intensity = Math.min(1, Math.max(0, 0.18 + n1 * 0.42 + ridge * ridge * 0.56));
+        const intensity = Math.min(1, Math.max(0, 0.42 + n1 * 0.34 + ridge * ridge * 0.44));
         const val = Math.round(intensity * 255);
-        const alpha = Math.round(Math.min(1, 0.24 + intensity * 0.82) * 255);
+        const alpha = Math.round(Math.min(1, 0.74 + intensity * 0.26) * 255);
         const idx = (y * 256 + x) * 4;
         data[idx] = val;
         data[idx + 1] = val;
@@ -202,9 +201,9 @@ export function createVFXTextureAtlas(): VFXTextureAtlas {
         const w = periodicFbm(u, v, 4, 3, 67);
         const cell = periodicFbm(u + w * 0.28, v * 1.0 - w * 0.18, 5, 4, 83);
         const vein = Math.pow(Math.max(0, 1 - Math.abs(cell * 2 - 1) * 1.45), 1.8);
-        const intensity = Math.min(1, Math.max(0, 0.12 + cell * 0.28 + vein * 0.78));
+        const intensity = Math.min(1, Math.max(0, 0.36 + cell * 0.28 + vein * 0.56));
         const val = Math.round(intensity * 255);
-        const alpha = Math.round(Math.min(1, 0.28 + vein * 0.72 + cell * 0.18) * 255);
+        const alpha = Math.round(Math.min(1, 0.74 + vein * 0.26 + cell * 0.12) * 255);
         const idx = (y * 256 + x) * 4;
         data[idx] = val;
         data[idx + 1] = Math.round(val * 0.92);
@@ -238,9 +237,9 @@ export function createVFXTextureAtlas(): VFXTextureAtlas {
         const band = Math.sin((u * 3 + v * 2 + w * 0.85) * Math.PI * 2);
         const filament = Math.pow(Math.max(0, 1 - Math.abs(band) * 1.15), 2.2);
         const arc = periodicFbm(u * 1.0 + w * 0.16, v * 1.0, 6, 3, 109);
-        const intensity = Math.min(1, Math.max(0, 0.16 + filament * 0.74 + arc * 0.34));
+        const intensity = Math.min(1, Math.max(0, 0.42 + filament * 0.54 + arc * 0.26));
         const val = Math.round(intensity * 255);
-        const alpha = Math.round(Math.min(1, 0.22 + intensity * 0.85) * 255);
+        const alpha = Math.round(Math.min(1, 0.72 + intensity * 0.28) * 255);
         const idx = (y * 256 + x) * 4;
         data[idx] = val;
         data[idx + 1] = val;
@@ -275,10 +274,10 @@ export function createVFXTextureAtlas(): VFXTextureAtlas {
         const s1 = Math.sin((u * 4 + v * 2 + turb * 0.45) * Math.PI * 2) * 0.5 + 0.5;
         const s2 = Math.sin((u * 8 + v * 3 - turb * 0.35) * Math.PI * 2) * 0.5 + 0.5;
         const streak = Math.pow(s1, 2.4) * 0.68 + Math.pow(s2, 3.2) * 0.48;
-        const wisp = Math.min(1, Math.max(0, 0.08 + streak + turb * 0.16));
+        const wisp = Math.min(1, Math.max(0, 0.48 + streak * 0.44 + turb * 0.18));
         const val = Math.round(wisp * 255);
-        // Strong alpha contrast so wind gaps remain airy while spiral streams pop crisply
-        const alpha = Math.round(Math.min(1, Math.max(0.06, streak * 0.96 + turb * 0.14)) * 255);
+        // Strong body density with visible swirling wind ribbons (~85% overall body)
+        const alpha = Math.round(Math.min(1, Math.max(0.58, 0.54 + streak * 0.46 + turb * 0.16)) * 255);
         const idx = (y * 256 + x) * 4;
         data[idx] = val;
         data[idx + 1] = val;
@@ -307,18 +306,18 @@ export function createVFXTextureAtlas(): VFXTextureAtlas {
     for (let y = 0; y < 64; y++) {
       const v = y / 63; // across ribbon width
       const edgeDist = Math.abs(v - 0.5) * 2;
-      const crossFade = Math.pow(Math.max(0, 1 - edgeDist), 1.35);
+      const crossFade = Math.pow(Math.max(0, 1 - edgeDist), 0.72);
       const streak =
-        0.55 +
-        0.25 * Math.sin(v * Math.PI * 10) +
-        0.2 * Math.sin(v * Math.PI * 22 + 1.2);
+        0.82 +
+        0.10 * Math.sin(v * Math.PI * 10) +
+        0.08 * Math.sin(v * Math.PI * 22 + 1.2);
       for (let x = 0; x < 256; x++) {
         const u = x / 255; // along ribbon arc length
         const tipEnv = Math.sin(u * Math.PI);
-        const endFade = Math.pow(Math.max(0, tipEnv), 0.7);
-        const leadingBias = Math.pow(Math.max(0, 1 - Math.abs(v - 0.56) * 2.1), 1.6);
-        const alpha = Math.min(1, Math.max(0, endFade * crossFade * (0.68 + 0.32 * streak)));
-        const lum = Math.round(Math.min(255, (0.62 + 0.38 * leadingBias) * 255));
+        const endFade = Math.pow(Math.max(0, tipEnv), 0.36);
+        const leadingBias = Math.pow(Math.max(0, 1 - Math.abs(v - 0.56) * 2.1), 1.4);
+        const alpha = Math.min(1, Math.max(0, endFade * crossFade * (0.90 + 0.10 * streak)));
+        const lum = Math.round(Math.min(255, (0.86 + 0.14 * leadingBias) * 255));
         const idx = (y * 256 + x) * 4;
         data[idx] = lum;
         data[idx + 1] = lum;
@@ -347,12 +346,12 @@ export function createVFXTextureAtlas(): VFXTextureAtlas {
         const dy = (y - 128) / 124;
         const r = Math.hypot(dx, dy);
         const ang = Math.atan2(dy, dx);
-        const rays = 0.72 + 0.28 * Math.sin(ang * 18 + r * 6) * Math.cos(ang * 11 - r * 4);
-        const outerFade = Math.max(0, Math.min(1, (1.0 - r) / 0.16));
-        const innerFade = Math.max(0, Math.min(1, (r - 0.56) / 0.28));
-        const crest = Math.exp(-Math.pow((r - 0.85) / 0.095, 2));
-        const ringAlpha = Math.min(1, Math.max(0, outerFade * innerFade * (0.45 + 0.55 * crest) * rays));
-        const lum = Math.round(Math.min(255, (0.65 + 0.35 * crest) * 255));
+        const rays = 0.86 + 0.14 * Math.sin(ang * 18 + r * 6) * Math.cos(ang * 11 - r * 4);
+        const outerFade = Math.max(0, Math.min(1, (1.0 - r) / 0.14));
+        const innerFade = Math.max(0, Math.min(1, (r - 0.50) / 0.24));
+        const crest = Math.exp(-Math.pow((r - 0.83) / 0.14, 2));
+        const ringAlpha = Math.min(1, Math.max(0, outerFade * innerFade * (0.76 + 0.24 * crest) * rays));
+        const lum = Math.round(Math.min(255, (0.84 + 0.16 * crest) * 255));
         const idx = (y * 256 + x) * 4;
         data[idx] = lum;
         data[idx + 1] = lum;

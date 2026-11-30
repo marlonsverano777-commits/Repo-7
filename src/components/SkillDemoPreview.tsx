@@ -10,6 +10,7 @@ import {
   SkinId,
 } from '../shared/gameData.ts';
 import { AWAKENING_CONFIG } from '../shared/awakeningConfig.ts';
+import { resolveSkinVfxPalette } from '../shared/skinVfxPalettes.ts';
 import {
   FighterRig,
   computeActorPose,
@@ -186,7 +187,7 @@ export const SkillDemoPreview: React.FC<SkillDemoPreviewProps> = React.memo(
       const ringOuterMat = new THREE.MeshBasicMaterial({
         color: 0x38bdf8,
         transparent: true,
-        opacity: 0.6,
+        opacity: 0.86,
         side: THREE.DoubleSide,
       });
       const ringOuter = new THREE.Mesh(ringOuterGeo, ringOuterMat);
@@ -198,7 +199,7 @@ export const SkillDemoPreview: React.FC<SkillDemoPreviewProps> = React.memo(
       const ringInnerMat = new THREE.MeshBasicMaterial({
         color: 0xfacc15,
         transparent: true,
-        opacity: 0.38,
+        opacity: 0.82,
         side: THREE.DoubleSide,
       });
       const ringInner = new THREE.Mesh(ringInnerGeo, ringInnerMat);
@@ -322,7 +323,9 @@ export const SkillDemoPreview: React.FC<SkillDemoPreviewProps> = React.memo(
         const sid = skinRef.current;
         const tab = tabRef.current;
         const spec = FIGHTER_BY_ID[fid];
-        ringOuterMat.color.setHex(spec.hex);
+        const sPal = resolveSkinVfxPalette(fid, sid);
+        ringOuterMat.color.setHex(sPal.additiveHex);
+        ringInnerMat.color.setHex(sPal.secondaryHex);
 
         rebuildRigs(fid, sid);
         const cRig = casterRig!;
@@ -362,7 +365,7 @@ export const SkillDemoPreview: React.FC<SkillDemoPreviewProps> = React.memo(
             caster.rotY = Math.PI * 0.5 + Math.sin(cyc * 2) * 0.4;
             if (cyc > 0.3 && cyc < 0.45) {
               triggerOnce('jm-pas', () => {
-                vfx.spawnSparks(caster.x, caster.y + 0.6, caster.z, 0xfacc15, 6, 1.2, 6, 0.35);
+                vfx.spawnSparks(caster.x, caster.y + 0.6, caster.z, sPal.primaryHex, 6, 1.2, 6, 0.35);
               });
             }
           } else if (fid === 'marjohn') {
@@ -373,7 +376,7 @@ export const SkillDemoPreview: React.FC<SkillDemoPreviewProps> = React.memo(
             caster.z = Math.cos(cyc * 2.4) * 0.85;
             if (cyc > 0.4 && cyc < 0.55) {
               triggerOnce('mar-pas', () => {
-                vfx.spawnShockwave(caster.x, caster.y + 0.4, caster.z, 0x38bdf8, 0.4, 2.2, 0.45);
+                vfx.spawnShockwave(caster.x, caster.y + 0.4, caster.z, sPal.primaryHex, 2.4, 0.45);
               });
             }
           } else if (fid === 'prime') {
@@ -381,8 +384,8 @@ export const SkillDemoPreview: React.FC<SkillDemoPreviewProps> = React.memo(
             caster.x = -1.9 + Math.min(1.8, cyc * 1.2);
             if (cyc > 1.1 && cyc < 1.28) {
               triggerOnce('pri-pas', () => {
-                vfx.spawnShockwave(caster.x, 0.25, caster.z, 0xf43f5e, 0.5, 3.0, 0.48);
-                vfx.spawnCracks(caster.x, 0.05, caster.z, 0xf97316, 4, 1.0, 0.8);
+                vfx.spawnShockwave(caster.x, 0.25, caster.z, sPal.primaryHex, 3.0, 0.48);
+                vfx.spawnCracks(caster.x, 0.05, caster.z, sPal.secondaryHex, 4, 1.0, 0.8);
               });
             }
           } else if (fid === 'damen') {
@@ -390,7 +393,7 @@ export const SkillDemoPreview: React.FC<SkillDemoPreviewProps> = React.memo(
             caster.z = Math.sin(cyc * 3.8) * 1.3;
             if (cyc > 0.7 && cyc < 0.85) {
               triggerOnce('dam-pas', () => {
-                vfx.spawnTracer(caster.x + 0.5, 1.0, caster.z, dummy.x, 1.0, dummy.z, sid === 'ascended' ? 0x18181b : 0xfacc15, 0.22);
+                vfx.spawnTracer(caster.x + 0.5, 1.0, caster.z, dummy.x, 1.0, dummy.z, sPal.primaryHex, 0.22);
                 triggerFighterHitFlash(dRig, 0.14);
               });
             }
@@ -400,16 +403,17 @@ export const SkillDemoPreview: React.FC<SkillDemoPreviewProps> = React.memo(
             caster.rotY = cyc < 1.3 ? Math.PI * 0.5 : -Math.PI * 0.5;
             if (cyc >= 1.3 && cyc < 1.45) {
               triggerOnce('khen-pas', () => {
-                vfx.spawnGhost(-1.8, 0, 0, 0xa855f7, 2.8, 0, 0, 0.36, 0.65);
+                vfx.spawnGhost(-1.8, 0, 0, sPal.primaryHex, 2.8, 0, 0, 0.36, 0.65);
                 emitDemoEvent({
                   kind: 'hit',
                   attackerId: caster.playerId,
                   targetId: dummy.playerId,
                   fighterId: fid,
+                  skinId: sid,
                   x: dummy.x,
                   y: 1.0,
                   z: dummy.z,
-                  colorHex: 0xa855f7,
+                  colorHex: sPal.primaryHex,
                   damage: 18,
                   isBackstab: true,
                 });
@@ -432,7 +436,7 @@ export const SkillDemoPreview: React.FC<SkillDemoPreviewProps> = React.memo(
             caster.x = -1.8;
           }
           if (localT > 0.14 && localT < 0.26) {
-            const shotHex = fid === 'damen' && sid === 'ascended' ? 0x18181b : spec.hex;
+            const shotHex = sPal.primaryHex;
             triggerOnce(`m1-${step}`, () => {
               if (fid === 'damen' || fid === 'marjohn') {
                 vfx.spawnTracer(caster.x + 0.6, 1.0, 0, dummy.x, 1.0, 0, shotHex, 0.22);
@@ -474,7 +478,7 @@ export const SkillDemoPreview: React.FC<SkillDemoPreviewProps> = React.memo(
             }
           }
           if (cyc > 0.2 && cyc < 0.35) {
-            const castHex = fid === 'damen' && sid === 'ascended' ? 0x18181b : spec.hex;
+            const castHex = sPal.primaryHex;
             triggerOnce(`cast-${slot}`, () => {
               emitDemoEvent({
                 kind: 'cast',
@@ -491,21 +495,21 @@ export const SkillDemoPreview: React.FC<SkillDemoPreviewProps> = React.memo(
               });
               if (slot === 4 || slot === 6) {
                 if (fid === 'jm') {
-                  vfx.spawnBeam(caster.x + 0.6, 1.05, 0, 1, 0, 0x38bdf8);
+                  vfx.spawnBeam(caster.x + 0.6, 1.05, 0, 1, 0, sPal.primaryHex, sPal.secondaryHex, sPal.coreHex);
                 } else if (fid === 'prime') {
-                  vfx.spawnCraterSlam(dummy.x, 0.04, 0, 3.6, 0xf43f5e);
+                  vfx.spawnCraterSlam(dummy.x, 0.04, 0, 3.6, sPal.primaryHex, sPal.secondaryHex, false, sPal.coreHex);
                 } else if (fid === 'marjohn') {
-                  vfx.spawnVortexDebris(dummy.x, 0.4, 0, 3.2, 0x22d3ee, 12);
+                  vfx.spawnVortexDebris(dummy.x, 0.4, 0, 3.2, sPal.primaryHex, 12);
                 } else if (fid === 'khen') {
-                  vfx.spawnSlash(dummy.x, 1.05, 0, 0xa855f7, 2.2);
+                  vfx.spawnSlash(dummy.x, 1.05, 0, Math.PI * 0.5, sPal.primaryHex, 2.2, Math.PI * 0.42, 0, 0.2, 0.28, sPal.coreHex);
                 } else {
-                  vfx.spawnTracer(caster.x + 0.5, 1.0, 0, dummy.x, 1.0, 0, sid === 'ascended' ? 0x09090b : 0xfacc15, 0.3);
+                  vfx.spawnTracer(caster.x + 0.5, 1.0, 0, dummy.x, 1.0, 0, sPal.primaryHex, 0.3);
                 }
               }
             });
           }
           if (cyc > 0.55 && cyc < 0.72) {
-            const hitHex = fid === 'damen' && sid === 'ascended' ? 0x18181b : spec.hex;
+            const hitHex = sPal.primaryHex;
             triggerOnce(`hit-${slot}`, () => {
               emitDemoEvent({
                 kind: 'hit',
@@ -566,7 +570,7 @@ export const SkillDemoPreview: React.FC<SkillDemoPreviewProps> = React.memo(
             }
             if (leg !== jmLegIdx) {
               jmLegIdx = leg;
-              vfx.spawnShockTorus(p0[0], 0.5, p0[1], 0xfacc15, 1.15);
+              vfx.spawnShockTorus(p0[0], 0.5, p0[1], sPal.primaryHex, 1.15);
             }
             dummy.x = 0.2;
             dummy.z = 0.1;
@@ -586,10 +590,11 @@ export const SkillDemoPreview: React.FC<SkillDemoPreviewProps> = React.memo(
                 kind: 'meteorFist',
                 attackerId: caster.playerId,
                 fighterId: 'prime',
+                skinId: sid,
                 x: mx,
                 y: 0,
                 z: mz,
-                colorHex: 0xf97316,
+                colorHex: sPal.primaryHex,
                 radius: 2.2,
               });
             }
@@ -614,17 +619,16 @@ export const SkillDemoPreview: React.FC<SkillDemoPreviewProps> = React.memo(
             if (Math.floor(cyc * 2.5) > Math.floor((cyc - dt) * 2.5)) {
               const wallX = 4.6;
               const wallZ = Math.sin(cyc * 2.2) * 2.6;
-              const isAsc = sid === 'ascended';
-              vfx.spawnTracer(caster.x + 0.5, 1.0, 0, wallX, 1.0, wallZ, isAsc ? 0x09090b : 0xfde047, 0.35);
-              vfx.spawnTracer(wallX, 1.0, wallZ, dummy.x, 1.0, 0, isAsc ? 0x18181b : 0xfef08a, 0.35);
-              vfx.spawnSparks(wallX, 1.0, wallZ, isAsc ? 0xcbd5e1 : 0xfde047, 6, 1.2, 6, 0.25);
+              vfx.spawnTracer(caster.x + 0.5, 1.0, 0, wallX, 1.0, wallZ, sPal.primaryHex, 0.35);
+              vfx.spawnTracer(wallX, 1.0, wallZ, dummy.x, 1.0, 0, sPal.secondaryHex, 0.35);
+              vfx.spawnSparks(wallX, 1.0, wallZ, sPal.coreHex, 6, 1.2, 6, 0.25);
               triggerFighterHitFlash(dRig, 0.1);
             }
           } else {
             caster.x = -1.4;
             dummy.x = 1.4;
             if (Math.floor(cyc * 1.6) > Math.floor((cyc - dt) * 1.6)) {
-              vfx.spawnVortexDebris(0.5, 0.4, 0, 3.0, 0x22d3ee, 8);
+              vfx.spawnVortexDebris(0.5, 0.4, 0, 3.0, sPal.primaryHex, 8);
             }
           }
 
@@ -641,8 +645,8 @@ export const SkillDemoPreview: React.FC<SkillDemoPreviewProps> = React.memo(
             remaining: cycleDur - cyc,
             duration: cycleDur,
             sureHitTimer: 0,
-            primaryHex: domCfg.primaryHex,
-            secondaryHex: domCfg.secondaryHex,
+            primaryHex: sPal.primaryHex,
+            secondaryHex: sPal.secondaryHex,
             jackpotActive: fid === 'damen',
             khenClones,
             jmWebLines: jmLines,
@@ -653,8 +657,7 @@ export const SkillDemoPreview: React.FC<SkillDemoPreviewProps> = React.memo(
           auraTickTimer -= dt;
           if (auraTickTimer <= 0) {
             auraTickTimer = 0.22;
-            const auraHex = AWAKENING_CONFIG.AWAKENED_KITS[fid]?.auraPrimaryHex ?? spec.hex;
-            vfx.emitAwakenedStatusParticles(caster.x, caster.y, caster.z, auraHex, fid, sid);
+            vfx.emitAwakenedStatusParticles(caster.x, caster.y, caster.z, sPal.additiveHex, fid, sid);
             if (sid === 'ascended') {
               vfx.emitAscendedAwakenedAura(caster.x, caster.y, caster.z, fid, sid);
             }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
   AbilitySlot,
@@ -17,11 +17,13 @@ import {
   AwakeningDebugAction,
 } from './shared/gameData.ts';
 import { AWAKENING_CONFIG } from './shared/awakeningConfig.ts';
+import { resolveSkinVfxPalette } from './shared/skinVfxPalettes.ts';
 import { CutsceneDirector } from './game/awakeningLogic.ts';
 import { LocalRoomSession } from './game/localRoomClient.ts';
 import { LobbyLanding } from './components/LobbyLanding.tsx';
 import { LoginScreen } from './components/LoginScreen.tsx';
 import { TekkenPickScreen } from './components/TekkenPickScreen.tsx';
+import { MapVoteScreen } from './components/MapVoteScreen.tsx';
 import {
   ArenaViewport,
   DamagePopup,
@@ -41,19 +43,37 @@ import { FirebaseSetupModal } from './components/FirebaseSetupModal.tsx';
 import { SkinShopModal } from './components/SkinShopModal.tsx';
 import { ScreenTransition } from './components/ScreenTransition.tsx';
 import { HudCustomizerModal } from './components/HudCustomizerModal.tsx';
+import { FriendsModal } from './components/FriendsModal.tsx';
+import { LeaderboardModal } from './components/LeaderboardModal.tsx';
+import { InviteToastBanner } from './components/InviteToastBanner.tsx';
+import { PermanentNameModal } from './components/PermanentNameModal.tsx';
+import { LandscapeLockGate } from './components/LandscapeLockGate.tsx';
+import { TutorialModal } from './components/TutorialModal.tsx';
+import { doc, updateDoc, serverTimestamp } from 'firebase/firestore';
 import { prewarmCutscenePortraits } from './game/cutscenePortraitRenderer.ts';
 import { janeCutsceneAudio, soundEngine } from './game/soundEngine.ts';
 import { canEnterArena } from './game/userLogic.ts';
 import { DOMAIN_CONFIGS } from './game/domainLogic.ts';
 import { shouldThrottleUpdate } from './game/combatMath.ts';
 import {
+  type QualityPreset,
   canSendWsPayload,
+  loadSavedQualityPreset,
   quantizeNetFloat,
+  saveQualityPreset,
   shouldSendMovePacket,
   updateRttJitterSample,
 } from './game/perfConfig.ts';
 import { isSkinUnlocked, purchaseSkin } from './game/shopLogic.ts';
-import type { AimPreviewState } from './game/vfxManager.ts';
+import { type AimPreviewState } from './game/vfxManager.ts';
+import {
+  type EmoteId,
+  STARTER_EMOTE_IDS,
+  assignEmoteWheelSlot,
+  purchaseEmote,
+  sanitizeEquippedEmotes,
+  sanitizeUnlockedEmotes,
+} from './shared/emotes.ts';
 import { type CustomHudLayout, sanitizeHudLayout } from './shared/hudLayout.ts';
 import {
   AccountStoreState,
@@ -71,19 +91,30 @@ import {
   recordGuestMatchReward,
   recordMatchReward,
   saveGuestSession,
+  setAccountEquippedEmotes,
   setAccountHudLayout,
+  setGuestEquippedEmotes,
   setGuestHudLayout,
+  unlockAccountEmote,
   unlockAccountSkin,
+  unlockGuestEmote,
   unlockGuestSkin,
 } from './game/accountStore.ts';
-import { auth, isFirebaseConfigPlaceholder } from './firebase.ts';
+import { auth, db, isFirebaseConfigPlaceholder, persistenceReadyPromise } from './firebase.ts';
 import {
   CloudUserProfile,
   adminUpdateUserCoins,
+  buildFallbackCloudProfile,
+  claimPermanentNameInCloud,
   commitMatchResultToCloud,
+  completeTutorialAndGrantCoins,
+  equipEmotesInCloud,
   equipSkinInCloud,
   isAdminEmail,
+  loadCachedCloudProfile,
+  purchaseEmoteInCloud,
   purchaseSkinInCloud,
+  saveCachedCloudProfile,
   saveHudLayoutInCloud,
   signInWithGoogleCloud,
   signOutCloudUser,
@@ -91,6 +122,23 @@ import {
   syncCloudPresence,
   upsertCloudUserOnLogin,
 } from './game/firebaseUsers.ts';
+import {
+  type FriendRecord,
+  type FriendRequestRecord,
+  type LeaderboardEntry,
+  type RoomInviteRecord,
+  dismissAcceptedJoinRequest,
+  lookupPlayerByPermanentName,
+  removeFriendInCloud,
+  respondToFriendRequest,
+  respondToRoomInvite,
+  sendFriendRequest,
+  sendRoomInviteOrJoinRequest,
+  subscribeFriendRequests,
+  subscribeFriends,
+  subscribeLeaderboard,
+  subscribeRoomInvites,
+} from './game/firebaseSocial.ts';
 
 function formatReadableAuthError(err: unknown, fallback: string): string {
   const raw = err instanceof Error ? err.message : fallback;
@@ -105,7 +153,7 @@ function formatReadableAuthError(err: unknown, fallback: string): string {
   return raw || fallback;
 }
 
-const APP_VERSION = 14;
+const APP_VERSION = 30;
 
 const SCREEN_TINT_STYLES: Record<ScreenTintKind, string> = {
   'high-noon-amber': 'radial-gradient(circle at 50% 42%, rgba(251, 191, 36, 0.26), rgba(180, 83, 9, 0.34) 75%)',
@@ -142,11 +190,17 @@ export default function App() {
     open: boolean;
     fighterId?: FighterId;
     skinId?: SkinId;
+    tab?: 'skins' | 'emotes';
   }>({ open: false });
   const [debugOpen, setDebugOpen] = useState<boolean>(
     () => new URLSearchParams(window.location.search).get('debug') === '1'
   );
   const [commandOpen, setCommandOpen] = useState<boolean>(false);
+  const [qualityPreset, setQualityPreset] = useState<QualityPreset>(() => loadSavedQualityPreset());
+  const handleChangeQualityPreset = useCallback((next: QualityPreset) => {
+    setQualityPreset(next);
+    saveQualityPreset(next);
+  }, []);
 
   // Cutscene master clock & Jane audio timeline refs
   const cutsceneIdRef = useRef<string | null>(null);
@@ -198,21 +252,91 @@ export default function App() {
     accentHex?: string;
   }>({ key: 0, label: 'KOOPAL CLASH' });
 
-  // Firebase Auth + Firestore Cloud Profile State
+  // Firebase Auth + Firestore Cloud Profile State (hydrates synchronously if session exists)
   const isPlaceholderConfig = isFirebaseConfigPlaceholder();
-  const [cloudUser, setCloudUser] = useState<CloudUserProfile | null>(null);
+  const [cloudUser, setCloudUser] = useState<CloudUserProfile | null>(() => {
+    if (isPlaceholderConfig || !auth?.currentUser) return null;
+    return loadCachedCloudProfile(auth.currentUser.uid);
+  });
   const [authLoading, setAuthLoading] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [showAdminMonitor, setShowAdminMonitor] = useState<boolean>(false);
   const [showFirebaseGuide, setShowFirebaseGuide] = useState<boolean>(false);
+  const [tutorialModalOpen, setTutorialModalOpen] = useState<boolean>(false);
+  const [isPortrait, setIsPortrait] = useState<boolean>(false);
+
+  useEffect(() => {
+    const checkPortrait = () => {
+      setIsPortrait(window.innerHeight > window.innerWidth);
+    };
+    checkPortrait();
+    window.addEventListener('resize', checkPortrait);
+    window.addEventListener('orientationchange', checkPortrait);
+    return () => {
+      window.removeEventListener('resize', checkPortrait);
+      window.removeEventListener('orientationchange', checkPortrait);
+    };
+  }, []);
+
+  useEffect(() => {
+    const onActivity = () => {
+      if (!db || !cloudUser?.uid || isPlaceholderConfig) return;
+      const now = Date.now();
+      const lastSync = (window as unknown as { __lastIntSyncMs?: number }).__lastIntSyncMs || 0;
+      if (now - lastSync > 15000) {
+        (window as unknown as { __lastIntSyncMs?: number }).__lastIntSyncMs = now;
+        void updateDoc(doc(db, 'users', cloudUser.uid), {
+          lastInteractionMs: serverTimestamp(),
+        }).catch(() => {});
+      }
+    };
+    window.addEventListener('pointerdown', onActivity, { passive: true });
+    window.addEventListener('keydown', onActivity, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', onActivity);
+      window.removeEventListener('keydown', onActivity);
+    };
+  }, [cloudUser?.uid, isPlaceholderConfig]);
+
+  const handleCompleteTutorial = async (rewardCoins: number) => {
+    if (cloudUser) {
+      try {
+        const updated = await completeTutorialAndGrantCoins(cloudUser, rewardCoins);
+        setCloudUser(updated);
+        soundEngine.play('victory');
+        triggerScreenTransition('TUTORIAL COMPLETE', `+${rewardCoins.toLocaleString()} COINS GRANTED!`, '#f59e0b');
+      } catch (err) {
+        console.warn('Failed to save tutorial completion in cloud:', err);
+        setF9BonusCoins((c) => c + rewardCoins);
+        soundEngine.play('victory');
+      }
+    } else {
+      setF9BonusCoins((c) => c + rewardCoins);
+      soundEngine.play('victory');
+      triggerScreenTransition('TUTORIAL COMPLETE', `+${rewardCoins.toLocaleString()} COINS GRANTED!`, '#f59e0b');
+    }
+  };
   const [hudCustomizerOpen, setHudCustomizerOpen] = useState<boolean>(false);
+  const [friendsModalOpen, setFriendsModalOpen] = useState<boolean>(false);
+  const [leaderboardModalOpen, setLeaderboardModalOpen] = useState<boolean>(false);
+  const [leaderboardEntries, setLeaderboardEntries] = useState<LeaderboardEntry[]>([]);
+  const [friendsList, setFriendsList] = useState<FriendRecord[]>([]);
+  const [incomingFriendReqs, setIncomingFriendReqs] = useState<FriendRequestRecord[]>([]);
+  const [outgoingFriendReqs, setOutgoingFriendReqs] = useState<FriendRequestRecord[]>([]);
+  const [incomingRoomInvites, setIncomingRoomInvites] = useState<RoomInviteRecord[]>([]);
+  const pendingInviteCreateTargetRef = useRef<{ uid: string; displayName: string } | null>(null);
+  const pendingJoinApprovalRef = useRef<RoomInviteRecord | null>(null);
+  const lastPresenceRef = useRef<{ status: string; fighter?: FighterId; roomCode: string }>({
+    status: '',
+    roomCode: '',
+  });
 
   // Local test fallback account & Guest session state
   const [accountStore, setAccountStore] = useState<AccountStoreState>(() => loadAccountStore());
   const [guestSession, setGuestSession] = useState<GuestSession | null>(() => loadGuestSession());
   const [f9BonusCoins, setF9BonusCoins] = useState<number>(() => {
     try {
-      const n = Number(sessionStorage.getItem('koopal_f9_bonus_coins_v1') || '0');
+      const n = Number(localStorage.getItem('koopal_f9_bonus_coins_v1') || '0');
       return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
     } catch {
       return 0;
@@ -220,11 +344,20 @@ export default function App() {
   });
   const [f9UnlockedSkins, setF9UnlockedSkins] = useState<string[]>(() => {
     try {
-      const raw = sessionStorage.getItem('koopal_f9_bonus_skins_v1');
+      const raw = localStorage.getItem('koopal_f9_bonus_skins_v1');
       const parsed = raw ? (JSON.parse(raw) as unknown) : [];
       return Array.isArray(parsed)
         ? parsed.filter((s): s is string => typeof s === 'string' && s.includes(':'))
         : [];
+    } catch {
+      return [];
+    }
+  });
+  const [f9UnlockedEmotes, setF9UnlockedEmotes] = useState<EmoteId[]>(() => {
+    try {
+      const raw = localStorage.getItem('koopal_f9_bonus_emotes_v1');
+      const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+      return Array.isArray(parsed) ? sanitizeUnlockedEmotes(parsed as string[]) : [];
     } catch {
       return [];
     }
@@ -242,6 +375,20 @@ export default function App() {
     f9UnlockedSkins.length > 0
       ? Array.from(new Set([...baseUnlockedSkins, ...f9UnlockedSkins]))
       : baseUnlockedSkins;
+  const baseUnlockedEmotes =
+    cloudUser?.unlockedEmotes ??
+    activeAccount?.unlockedEmotes ??
+    guestSession?.unlockedEmotes ??
+    STARTER_EMOTE_IDS;
+  const unlockedEmotes = sanitizeUnlockedEmotes(
+    f9UnlockedEmotes.length > 0
+      ? [...baseUnlockedEmotes, ...f9UnlockedEmotes]
+      : baseUnlockedEmotes
+  );
+  const equippedEmotes = sanitizeEquippedEmotes(
+    cloudUser?.equippedEmotes ?? activeAccount?.equippedEmotes ?? guestSession?.equippedEmotes,
+    unlockedEmotes
+  );
   const myRoomFighterId: FighterId =
     room?.players.find((p) => p.playerId === playerId)?.fighterId ?? 'jm';
   const isAdmin = Boolean(cloudUser && isAdminEmail(cloudUser.email));
@@ -314,7 +461,10 @@ export default function App() {
     rawAutostartFighter === 'damen'
       ? rawAutostartFighter
       : null;
-  const savedName = sessionStorage.getItem('sc3d_name') || 'Player';
+  const savedName = localStorage.getItem('sc3d_name') || 'Player';
+  const [authHydrating, setAuthHydrating] = useState<boolean>(
+    () => !isPlaceholderConfig && Boolean(auth) && !autostartRequested
+  );
   const autostartPhaseRef = useRef<'idle' | 'created' | 'done'>('idle');
 
   const triggerScreenTransition = useCallback(
@@ -448,13 +598,15 @@ export default function App() {
       } else if (msg.type === 'domain:castStart') {
         const cfg = DOMAIN_CONFIGS[msg.fighterId];
         const snapCaster = liveSnapshotRef.current?.actors.find((a) => a.playerId === msg.casterId);
+        const cutSkin = msg.skinId ?? snapCaster?.skinId ?? 'ascended';
+        const cutPal = resolveSkinVfxPalette(msg.fighterId, cutSkin);
         setDomainCutIn({
           id: `cast-${msg.casterId}-${msg.timestamp}`,
           casterName: msg.casterName,
           fighterId: msg.fighterId,
-          skinId: msg.skinId ?? snapCaster?.skinId ?? 'ascended',
+          skinId: cutSkin,
           domainName: msg.domainName || cfg.domainName,
-          primaryHex: cfg.primaryHex,
+          primaryHex: cutPal.primaryHex,
         });
         return;
       } else if (msg.type === 'game:snapshot') {
@@ -519,35 +671,102 @@ export default function App() {
     return session;
   }, []);
 
-  // Firebase Auth listener (upserts user on login; live listener paused during solo/training gameplay)
+  // Permanent Firebase Auth persistence & listener (never kicks user out on transient errors or reload)
   useEffect(() => {
-    if (!auth || isPlaceholderConfig) return;
-    const unsubAuth = onAuthStateChanged(auth, async (user) => {
-      if (!user) {
-        setCloudUser(null);
-        return;
-      }
+    const firebaseAuth = auth;
+    if (!firebaseAuth || isPlaceholderConfig) {
+      setAuthHydrating(false);
+      return;
+    }
+    let cancelled = false;
+    let unsubAuth: () => void = () => {};
+    const safetyTimer = window.setTimeout(() => {
+      if (!cancelled) setAuthHydrating(false);
+    }, 3000);
+
+    const initAuth = async () => {
       try {
-        const guestLayout = loadGuestSession()?.hudLayout;
-        const profile = await upsertCloudUserOnLogin(user);
-        setAuthError(null);
-        setCloudUser(profile);
-        if (guestLayout?.customized && !profile.hudLayout?.customized) {
-          void saveHudLayoutInCloud(profile, guestLayout)
-            .then((updated) => setCloudUser(updated))
-            .catch(() => {});
+        await persistenceReadyPromise;
+        const authWithReady = firebaseAuth as typeof firebaseAuth & {
+          authStateReady?: () => Promise<void>;
+        };
+        if (typeof authWithReady.authStateReady === 'function') {
+          await authWithReady.authStateReady();
         }
-        if (profile.favoriteFighter) {
-          setLobbyFighterId(profile.favoriteFighter);
-        }
-        setGuestSession(null);
-        saveGuestSession(null);
-        sessionStorage.setItem('sc3d_name', profile.displayName.slice(0, 14));
-      } catch (err) {
-        setAuthError(formatReadableAuthError(err, 'Unable to sync profile with Firestore.'));
+      } catch {
+        // continue with onAuthStateChanged even if authStateReady isn't available
       }
-    });
+      if (cancelled) return;
+
+      unsubAuth = onAuthStateChanged(firebaseAuth, async (user) => {
+        if (cancelled) return;
+        try {
+          if (!user) {
+            if (!firebaseAuth.currentUser) {
+              setCloudUser(null);
+              saveCachedCloudProfile(null);
+            }
+            return;
+          }
+
+          // Hydrate cached cloud profile immediately so session is instant & never dropped
+          const cached = loadCachedCloudProfile(user.uid);
+          if (cached) {
+            setCloudUser(cached);
+            if (cached.favoriteFighter) {
+              setLobbyFighterId(cached.favoriteFighter);
+            }
+            setGuestSession(null);
+            saveGuestSession(null);
+            localStorage.setItem('sc3d_name', cached.displayName.slice(0, 20));
+            window.clearTimeout(safetyTimer);
+            setAuthHydrating(false);
+          }
+
+          const guestLayout = loadGuestSession()?.hudLayout;
+          try {
+            const profile = await upsertCloudUserOnLogin(user);
+            if (cancelled) return;
+            setAuthError(null);
+            setCloudUser(profile);
+            saveCachedCloudProfile(profile);
+            if (guestLayout?.customized && !profile.hudLayout?.customized) {
+              void saveHudLayoutInCloud(profile, guestLayout)
+                .then((updated) => {
+                  saveCachedCloudProfile(updated);
+                  setCloudUser(updated);
+                })
+                .catch(() => {});
+            }
+            if (profile.favoriteFighter) {
+              setLobbyFighterId(profile.favoriteFighter);
+            }
+            setGuestSession(null);
+            saveGuestSession(null);
+            localStorage.setItem('sc3d_name', profile.displayName.slice(0, 20));
+          } catch (syncErr) {
+            if (cancelled) return;
+            const fallback = buildFallbackCloudProfile(user);
+            setCloudUser((prev) => (prev?.uid === user.uid ? prev : fallback));
+            saveCachedCloudProfile(fallback);
+            setGuestSession(null);
+            saveGuestSession(null);
+            localStorage.setItem('sc3d_name', fallback.displayName.slice(0, 20));
+            console.warn('Firestore profile sync delayed, using cached cloud session:', syncErr);
+          }
+        } catch (err) {
+          setAuthError(formatReadableAuthError(err, 'Unable to sync profile with Firestore.'));
+        } finally {
+          window.clearTimeout(safetyTimer);
+          if (!cancelled) setAuthHydrating(false);
+        }
+      });
+    };
+
+    void initAuth();
     return () => {
+      cancelled = true;
+      window.clearTimeout(safetyTimer);
       unsubAuth();
     };
   }, [isPlaceholderConfig]);
@@ -556,32 +775,61 @@ export default function App() {
   useEffect(() => {
     if (!cloudUser?.uid || isPlaceholderConfig || inActiveLocalMatch) return;
     const unsub = subscribeOwnCloudUser(cloudUser.uid, (nextProfile) => {
+      saveCachedCloudProfile(nextProfile);
       setCloudUser(nextProfile);
     });
     return () => unsub();
   }, [cloudUser?.uid, isPlaceholderConfig, inActiveLocalMatch]);
 
-  // Sync live online / in-match status to Firestore (skipped during active Solo/Training matches)
+  // Sync live online / in-match status + active room code to Firestore & Leaderboard
   useEffect(() => {
     if (!cloudUser || inActiveLocalMatch) return;
     const inMatch = Boolean(room && room.phase !== 'lobby' && room.phase !== 'victory');
     const nextStatus = inMatch ? 'in-match' : 'online';
     const myRoomPlayer = room?.players.find((p) => p.playerId === playerId);
-    if (cloudUser.onlineStatus !== nextStatus || (myRoomPlayer && cloudUser.favoriteFighter !== myRoomPlayer.fighterId)) {
-      void syncCloudPresence(cloudUser.uid, nextStatus, myRoomPlayer?.fighterId).catch(() => {});
+    const nextFighter = myRoomPlayer?.fighterId ?? cloudUser.favoriteFighter;
+    const nextRoomCode =
+      room && !room.isSoloPractice && !room.isTrainingMode ? room.roomCode : '';
+    const prev = lastPresenceRef.current;
+    if (
+      prev.status !== nextStatus ||
+      prev.fighter !== nextFighter ||
+      prev.roomCode !== nextRoomCode
+    ) {
+      lastPresenceRef.current = {
+        status: nextStatus,
+        fighter: nextFighter,
+        roomCode: nextRoomCode,
+      };
+      void syncCloudPresence(
+        cloudUser.uid,
+        nextStatus,
+        myRoomPlayer?.fighterId,
+        cloudUser,
+        nextRoomCode
+      ).catch(() => {});
     }
-  }, [cloudUser?.uid, cloudUser?.onlineStatus, room?.phase, room?.players, playerId, inActiveLocalMatch]);
+  }, [
+    cloudUser,
+    room?.roomCode,
+    room?.phase,
+    room?.isSoloPractice,
+    room?.isTrainingMode,
+    room?.players,
+    playerId,
+    inActiveLocalMatch,
+  ]);
 
   // Mark offline cleanly on page unload if signed in
   useEffect(() => {
     const uid = cloudUser?.uid;
     if (!uid) return;
     const onUnload = () => {
-      void syncCloudPresence(uid, 'offline').catch(() => {});
+      void syncCloudPresence(uid, 'offline', undefined, cloudUser, '').catch(() => {});
     };
     window.addEventListener('beforeunload', onUnload);
     return () => window.removeEventListener('beforeunload', onUnload);
-  }, [cloudUser?.uid]);
+  }, [cloudUser]);
 
   useEffect(() => {
     let closedByUnmount = false;
@@ -613,7 +861,7 @@ export default function App() {
 
         const savedRoom = sessionStorage.getItem('sc3d_room');
         const savedToken = sessionStorage.getItem('sc3d_token');
-        const name = sessionStorage.getItem('sc3d_name') || 'Player';
+        const name = localStorage.getItem('sc3d_name') || 'Player';
         if (savedRoom && savedToken && !localSessionRef.current) {
           ws.send(
             JSON.stringify({
@@ -668,6 +916,8 @@ export default function App() {
         ? 'title'
         : room.phase === 'lobby'
         ? 'lobby'
+        : room.phase === 'mapVote'
+        ? 'mapVote'
         : room.phase === 'victory'
         ? 'gameover'
         : 'playing';
@@ -679,7 +929,10 @@ export default function App() {
       if (state === 'lobby') {
         soundEngine.play('transitionWhoosh');
         triggerScreenTransition('CHALLENGER SELECT', 'SQUAD ROOM READY', '#0ea5e9');
-      } else if (state === 'playing' && (prev === 'lobby' || prev === 'title')) {
+      } else if (state === 'mapVote') {
+        soundEngine.play('transitionWhoosh');
+        triggerScreenTransition('ARENA VOTE', '4 RANDOM STAGES · 5 SECONDS', '#38bdf8');
+      } else if (state === 'playing' && (prev === 'lobby' || prev === 'mapVote' || prev === 'title')) {
         soundEngine.play('transitionWhoosh');
         triggerScreenTransition('ENTERING ARENA', 'GET READY FOR BATTLE', '#f59e0b');
       } else if (state === 'title' && prev !== 'title') {
@@ -733,10 +986,10 @@ export default function App() {
     };
   }, []);
 
-  // Persist F9 bonus coins & skin unlocks cleanly across session reloads
+  // Persist F9 bonus coins, skin & emote unlocks cleanly across reloads
   useEffect(() => {
     try {
-      sessionStorage.setItem('koopal_f9_bonus_coins_v1', String(f9BonusCoins));
+      localStorage.setItem('koopal_f9_bonus_coins_v1', String(f9BonusCoins));
     } catch {
       // ignore storage errors
     }
@@ -744,11 +997,19 @@ export default function App() {
 
   useEffect(() => {
     try {
-      sessionStorage.setItem('koopal_f9_bonus_skins_v1', JSON.stringify(f9UnlockedSkins));
+      localStorage.setItem('koopal_f9_bonus_skins_v1', JSON.stringify(f9UnlockedSkins));
     } catch {
       // ignore storage errors
     }
   }, [f9UnlockedSkins]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('koopal_f9_bonus_emotes_v1', JSON.stringify(f9UnlockedEmotes));
+    } catch {
+      // ignore storage errors
+    }
+  }, [f9UnlockedEmotes]);
 
   // F9 Command Console toggle (anywhere) + Backquote Awakening Debug toggle (combat)
   useEffect(() => {
@@ -952,12 +1213,13 @@ export default function App() {
     if (!cloudUser && !activeAccount && !guestSession) {
       const guest = createGuestSession('GuestFighter');
       setGuestSession(guest);
-      sessionStorage.setItem('sc3d_name', guest.displayName);
+      localStorage.setItem('sc3d_name', guest.displayName);
       return;
     }
     const gate = canEnterArena({
       isPlaceholderConfig,
       hasCloudUser: Boolean(cloudUser),
+      nameLocked: cloudUser ? Boolean(cloudUser.nameLocked) : undefined,
       hasLocalAccount: Boolean(activeAccount),
       isGuest: Boolean(guestSession),
       isBanned: Boolean(cloudUser?.banned),
@@ -1019,7 +1281,7 @@ export default function App() {
       }
       setGuestSession(null);
       saveGuestSession(null);
-      sessionStorage.setItem('sc3d_name', profile.displayName.slice(0, 14));
+      localStorage.setItem('sc3d_name', profile.displayName.slice(0, 20));
       soundEngine.play('loginSuccess');
     } catch (err) {
       soundEngine.play('lockedError');
@@ -1047,7 +1309,7 @@ export default function App() {
       setF9BonusCoins(0);
     }
     setGuestSession(guest);
-    sessionStorage.setItem('sc3d_name', guest.displayName);
+    localStorage.setItem('sc3d_name', guest.displayName);
   }, [f9BonusCoins]);
 
   const handleGrantF9Coins = useCallback(
@@ -1099,6 +1361,7 @@ export default function App() {
     const gate = canEnterArena({
       isPlaceholderConfig,
       hasCloudUser: Boolean(cloudUser),
+      nameLocked: cloudUser ? Boolean(cloudUser.nameLocked) : undefined,
       hasLocalAccount: Boolean(activeAccount),
       isGuest: Boolean(guestSession),
       isBanned: Boolean(cloudUser?.banned),
@@ -1110,7 +1373,7 @@ export default function App() {
       return;
     }
     setErrorMessage(null);
-    sessionStorage.setItem('sc3d_name', name);
+    localStorage.setItem('sc3d_name', name);
     if (isLocalMode) {
       const session = startLocalRoomSession();
       session.send({
@@ -1135,28 +1398,202 @@ export default function App() {
     });
   };
 
-  const handleJoinRoom = (code: string, name: string) => {
-    const gate = canEnterArena({
-      isPlaceholderConfig,
-      hasCloudUser: Boolean(cloudUser),
-      hasLocalAccount: Boolean(activeAccount),
-      isGuest: Boolean(guestSession),
-      isBanned: Boolean(cloudUser?.banned),
-      connectionStatus,
+  const handleJoinRoom = useCallback(
+    (code: string, name: string) => {
+      const gate = canEnterArena({
+        isPlaceholderConfig,
+        hasCloudUser: Boolean(cloudUser),
+        nameLocked: cloudUser ? Boolean(cloudUser.nameLocked) : undefined,
+        hasLocalAccount: Boolean(activeAccount),
+        isGuest: Boolean(guestSession),
+        isBanned: Boolean(cloudUser?.banned),
+        connectionStatus,
+      });
+      if (!gate.allowed) {
+        soundEngine.play('lockedError');
+        setErrorMessage(gate.reason || 'Sign in with Google or play as Guest required.');
+        return;
+      }
+      if (localSessionRef.current) {
+        localSessionRef.current.dispose();
+        localSessionRef.current = null;
+      }
+      setErrorMessage(null);
+      localStorage.setItem('sc3d_name', name);
+      sendMsg({ type: 'room:join', roomCode: code, playerName: name });
+    },
+    [isPlaceholderConfig, cloudUser, activeAccount, guestSession, connectionStatus, sendMsg]
+  );
+
+  const handleJoinRoomRef = useRef(handleJoinRoom);
+  handleJoinRoomRef.current = handleJoinRoom;
+
+  // Realtime Social Listeners: Leaderboard, Friends, Friend Requests, and Live Room Invites
+  useEffect(() => {
+    if (!cloudUser?.uid || isPlaceholderConfig || inActiveLocalMatch) return;
+    const uid = cloudUser.uid;
+    const displayName = cloudUser.displayName;
+    const unsubLb = subscribeLeaderboard(setLeaderboardEntries);
+    const unsubFr = subscribeFriends(uid, setFriendsList);
+    const unsubReq = subscribeFriendRequests(uid, (inc, out) => {
+      setIncomingFriendReqs(inc);
+      setOutgoingFriendReqs(out);
     });
-    if (!gate.allowed) {
-      soundEngine.play('lockedError');
-      setErrorMessage(gate.reason || 'Sign in with Google or play as Guest required.');
-      return;
+    const unsubInv = subscribeRoomInvites(uid, (inc, acceptedJoinReqs) => {
+      setIncomingRoomInvites(inc);
+      if (acceptedJoinReqs.length > 0) {
+        const accepted = acceptedJoinReqs[0];
+        void dismissAcceptedJoinRequest(accepted.inviteId);
+        setFriendsModalOpen(false);
+        setLeaderboardModalOpen(false);
+        handleJoinRoomRef.current(accepted.roomCode, displayName);
+      }
+    });
+    return () => {
+      unsubLb();
+      unsubFr();
+      unsubReq();
+      unsubInv();
+    };
+  }, [cloudUser?.uid, cloudUser?.displayName, isPlaceholderConfig, inActiveLocalMatch]);
+
+  // Complete queued invite / join-request approval once a multiplayer roomCode is ready
+  useEffect(() => {
+    if (!cloudUser || !room || room.isSoloPractice || room.isTrainingMode || !room.roomCode) return;
+    const pendingTarget = pendingInviteCreateTargetRef.current;
+    if (pendingTarget) {
+      pendingInviteCreateTargetRef.current = null;
+      void sendRoomInviteOrJoinRequest({
+        myProfile: cloudUser,
+        target: pendingTarget,
+        kind: 'invite',
+        roomCode: room.roomCode,
+        gameMode: room.gameMode,
+      }).catch(() => {});
     }
-    if (localSessionRef.current) {
-      localSessionRef.current.dispose();
-      localSessionRef.current = null;
+    const pendingJoinReq = pendingJoinApprovalRef.current;
+    if (pendingJoinReq) {
+      pendingJoinApprovalRef.current = null;
+      void respondToRoomInvite(pendingJoinReq, true, room.roomCode, room.gameMode).catch(() => {});
     }
-    setErrorMessage(null);
-    sessionStorage.setItem('sc3d_name', name);
-    sendMsg({ type: 'room:join', roomCode: code, playerName: name });
-  };
+  }, [cloudUser, room]);
+
+  const friendUids = useMemo(() => new Set(friendsList.map((f) => f.friendUid)), [friendsList]);
+  const pendingOutgoingFriendUids = useMemo(
+    () => new Set(outgoingFriendReqs.map((r) => r.toUid)),
+    [outgoingFriendReqs]
+  );
+
+  const handleLockPermanentName = useCallback(
+    async (desiredName: string) => {
+      if (!cloudUser) return;
+      const updated = await claimPermanentNameInCloud(cloudUser, desiredName);
+      setCloudUser(updated);
+      localStorage.setItem('sc3d_name', updated.displayName.slice(0, 20));
+      soundEngine.play('loginSuccess');
+    },
+    [cloudUser]
+  );
+
+  const handleSendFriendReq = useCallback(
+    async (target: { uid: string; displayName: string }) => {
+      if (!cloudUser) throw new Error('Sign in with Google to add friends.');
+      await sendFriendRequest(cloudUser, target);
+    },
+    [cloudUser]
+  );
+
+  const handleAddFriendByName = useCallback(
+    async (rawName: string): Promise<string> => {
+      if (!cloudUser) throw new Error('Sign in with Google to add friends.');
+      const found = await lookupPlayerByPermanentName(rawName, leaderboardEntries);
+      if (!found) {
+        throw new Error(
+          `No player found named "${rawName.trim()}". Ask them to log in and lock their name first!`
+        );
+      }
+      await sendFriendRequest(cloudUser, { uid: found.uid, displayName: found.displayName });
+      return found.displayName;
+    },
+    [cloudUser, leaderboardEntries]
+  );
+
+  const handleRespondFriendReq = useCallback(
+    async (req: FriendRequestRecord, accept: boolean, senderFighter?: FighterId) => {
+      if (!cloudUser) return;
+      await respondToFriendRequest(cloudUser, req, accept, senderFighter);
+    },
+    [cloudUser]
+  );
+
+  const handleRemoveFriend = useCallback(
+    async (friendUid: string) => {
+      if (!cloudUser) return;
+      await removeFriendInCloud(cloudUser.uid, friendUid);
+    },
+    [cloudUser]
+  );
+
+  const handleInviteFriend = useCallback(
+    async (friend: FriendRecord) => {
+      if (!cloudUser) throw new Error('Sign in with Google first.');
+      if (room && !room.isSoloPractice && !room.isTrainingMode) {
+        await sendRoomInviteOrJoinRequest({
+          myProfile: cloudUser,
+          target: { uid: friend.friendUid, displayName: friend.displayName },
+          kind: 'invite',
+          roomCode: room.roomCode,
+          gameMode: room.gameMode,
+        });
+        return;
+      }
+      // Automatically create a multiplayer squad room, then dispatch invite on room:joined
+      pendingInviteCreateTargetRef.current = {
+        uid: friend.friendUid,
+        displayName: friend.displayName,
+      };
+      handleCreateRoom(cloudUser.displayName, { gameMode: selectedMode });
+    },
+    [cloudUser, room, selectedMode]
+  );
+
+  const handleAskToJoinFriend = useCallback(
+    async (friend: FriendRecord, liveInfo?: LeaderboardEntry) => {
+      if (!cloudUser) throw new Error('Sign in with Google first.');
+      await sendRoomInviteOrJoinRequest({
+        myProfile: cloudUser,
+        target: { uid: friend.friendUid, displayName: friend.displayName },
+        kind: 'join_request',
+        roomCode: liveInfo?.currentRoomCode ?? '',
+        gameMode: room?.gameMode ?? selectedMode,
+      });
+    },
+    [cloudUser, room?.gameMode, selectedMode]
+  );
+
+  const handleAcceptRoomInvite = useCallback(
+    async (invite: RoomInviteRecord) => {
+      if (!cloudUser) return;
+      if (invite.kind === 'invite') {
+        await respondToRoomInvite(invite, true);
+        setFriendsModalOpen(false);
+        setLeaderboardModalOpen(false);
+        handleJoinRoom(invite.roomCode, cloudUser.displayName);
+      } else {
+        if (room && !room.isSoloPractice && !room.isTrainingMode) {
+          await respondToRoomInvite(invite, true, room.roomCode, room.gameMode);
+        } else {
+          pendingJoinApprovalRef.current = invite;
+          handleCreateRoom(cloudUser.displayName, { gameMode: invite.gameMode || selectedMode });
+        }
+      }
+    },
+    [cloudUser, room, selectedMode, handleJoinRoom]
+  );
+
+  const handleDeclineRoomInvite = useCallback(async (invite: RoomInviteRecord) => {
+    await respondToRoomInvite(invite, false);
+  }, []);
 
   const handleLeave = () => {
     janeCutsceneAudio.rampFadeOut(0.35);
@@ -1468,7 +1905,7 @@ export default function App() {
     setAccountStore((prev) => {
       const res = loginOrCreateAccount(prev, username);
       if (res) {
-        sessionStorage.setItem('sc3d_name', res.account.username);
+        localStorage.setItem('sc3d_name', res.account.username);
         return res.store;
       }
       return prev;
@@ -1490,9 +1927,12 @@ export default function App() {
     }
   }, [unlockedSkins, myRoomFighterId, selectedSkin, room, sendMsg]);
 
-  const handleOpenShop = useCallback((fighterId?: FighterId, skinId?: SkinId) => {
-    setShopModal({ open: true, fighterId, skinId });
-  }, []);
+  const handleOpenShop = useCallback(
+    (fighterId?: FighterId, skinId?: SkinId, tab: 'skins' | 'emotes' = 'skins') => {
+      setShopModal({ open: true, fighterId, skinId, tab });
+    },
+    []
+  );
 
   const handleSaveHudLayout = useCallback(
     (nextLayout: CustomHudLayout) => {
@@ -1641,12 +2081,119 @@ export default function App() {
     [unlockedSkins, cloudUser, room, myRoomFighterId, sendMsg]
   );
 
+  const handlePurchaseEmote = useCallback(
+    async (emoteId: EmoteId): Promise<{ ok: boolean; error?: string }> => {
+      const check = purchaseEmote(activeCoins, unlockedEmotes, emoteId);
+      if (!check.ok) {
+        return { ok: false, error: check.reason };
+      }
+      const price = activeCoins - check.coins;
+      if (cloudUser) {
+        if (cloudUser.coins >= price) {
+          try {
+            const next = await purchaseEmoteInCloud(cloudUser, emoteId);
+            setCloudUser(next);
+          } catch (err) {
+            return {
+              ok: false,
+              error: err instanceof Error ? err.message : 'Unable to save emote purchase.',
+            };
+          }
+        } else if (f9BonusCoins >= price) {
+          setF9BonusCoins((c) => Math.max(0, c - price));
+          setF9UnlockedEmotes((prev) => (prev.includes(emoteId) ? prev : [...prev, emoteId]));
+        } else {
+          const fromCloud = Math.min(cloudUser.coins, price);
+          const fromBonus = price - fromCloud;
+          setF9BonusCoins((c) => Math.max(0, c - fromBonus));
+          setF9UnlockedEmotes((prev) => (prev.includes(emoteId) ? prev : [...prev, emoteId]));
+        }
+      } else if (activeAccount) {
+        const totalAvail = activeAccount.coins + f9BonusCoins;
+        if (totalAvail < price) {
+          return { ok: false, error: `Need ${price} Coins.` };
+        }
+        if (activeAccount.coins >= price) {
+          const res = unlockAccountEmote(accountStore, activeAccount.username, emoteId);
+          if (!res.ok) return { ok: false, error: 'Unable to unlock emote.' };
+          setAccountStore(res.store);
+        } else {
+          setF9BonusCoins((c) => Math.max(0, c - price));
+          setF9UnlockedEmotes((prev) => (prev.includes(emoteId) ? prev : [...prev, emoteId]));
+        }
+      } else if (guestSession) {
+        const totalAvail = guestSession.coins + f9BonusCoins;
+        if (totalAvail < price) {
+          return { ok: false, error: `Need ${price} Coins.` };
+        }
+        if (guestSession.coins >= price) {
+          const res = unlockGuestEmote(guestSession, emoteId);
+          if (!res.ok) return { ok: false, error: 'Unable to unlock emote.' };
+          setGuestSession(res.guest);
+        } else {
+          setF9BonusCoins((c) => Math.max(0, c - price));
+          setF9UnlockedEmotes((prev) => (prev.includes(emoteId) ? prev : [...prev, emoteId]));
+        }
+      } else {
+        return { ok: false, error: 'Sign in first to purchase emotes.' };
+      }
+      return { ok: true };
+    },
+    [activeCoins, unlockedEmotes, cloudUser, f9BonusCoins, activeAccount, accountStore, guestSession]
+  );
+
+  const handleEquipEmoteSlot = useCallback(
+    (slotIndex: number, emoteId: EmoteId) => {
+      const res = assignEmoteWheelSlot(equippedEmotes, unlockedEmotes, slotIndex, emoteId);
+      if (!res.ok) return;
+      if (cloudUser) {
+        setCloudUser((prev) => (prev ? { ...prev, equippedEmotes: res.equippedEmotes } : prev));
+        void equipEmotesInCloud(cloudUser, res.equippedEmotes)
+          .then((nextProfile) => setCloudUser(nextProfile))
+          .catch(() => {});
+        return;
+      }
+      if (activeAccount) {
+        setAccountStore((prev) =>
+          setAccountEquippedEmotes(prev, activeAccount.username, res.equippedEmotes).store
+        );
+        return;
+      }
+      if (guestSession) {
+        setGuestSession((prev) =>
+          prev ? setGuestEquippedEmotes(prev, res.equippedEmotes) : prev
+        );
+      }
+    },
+    [equippedEmotes, unlockedEmotes, cloudUser, activeAccount, guestSession]
+  );
+
+  const handleEmote = useCallback(
+    (emoteId: EmoteId | null) => {
+      sendMsg({ type: 'game:emote', emoteId });
+    },
+    [sendMsg]
+  );
+
   const isAuthenticatedOrGuest = Boolean(cloudUser || activeAccount || guestSession);
+  const socialBadgeCount = incomingFriendReqs.length + incomingRoomInvites.length;
+  const mustLockPermanentName = Boolean(
+    !isPlaceholderConfig && cloudUser && !cloudUser.nameLocked && !inActiveLocalMatch
+  );
+  const anyModalOpen =
+    shopModal.open ||
+    hudCustomizerOpen ||
+    showAdminMonitor ||
+    showFirebaseGuide ||
+    commandOpen ||
+    friendsModalOpen ||
+    leaderboardModalOpen ||
+    mustLockPermanentName;
 
   return (
-    <main className="relative w-full h-[100dvh] overflow-hidden bg-[#cdd8e6] text-slate-900">
+    <main className="fixed inset-0 w-full h-full overflow-hidden bg-[#cfd9e6] text-slate-900">
       {viewMode === 'cinema' ? (
-        <div className="fixed inset-0 w-full h-[100dvh] overflow-hidden">
+        <div className="fixed inset-0 w-full h-full overflow-hidden">
           <button
             type="button"
             onClick={() => setViewMode('game')}
@@ -1660,6 +2207,18 @@ export default function App() {
             className="w-full h-full border-0 block"
             allow="autoplay; fullscreen"
           />
+        </div>
+      ) : authHydrating && !room && !isAuthenticatedOrGuest && !autostartRequested ? (
+        <div
+          data-testid="auth-hydrating-splash"
+          className="fixed inset-0 w-full h-full bg-[#cfd9e6] flex flex-col items-center justify-center gap-3 text-slate-900 select-none"
+        >
+          <div className="px-4 py-1.5 rounded-full bg-amber-400 text-slate-950 font-display font-bold text-sm tracking-widest uppercase shadow-sm">
+            KOOPAL CLASH
+          </div>
+          <div className="text-xs font-semibold text-slate-600 animate-pulse">
+            Restoring account session...
+          </div>
         </div>
       ) : !room && !isAuthenticatedOrGuest && !autostartRequested ? (
         <LoginScreen
@@ -1690,7 +2249,10 @@ export default function App() {
           appVersion={APP_VERSION}
           previewFighterId={lobbyFighterId}
           previewSkinId={selectedSkin}
+          unlockedSkins={unlockedSkins}
+          equippedEmotes={equippedEmotes}
           onChangePreviewFighter={setLobbyFighterId}
+          onSelectPreviewSkin={(fighterId, skinId) => handleEquipSkin(fighterId, skinId)}
           onGoogleSignIn={handleGoogleSignIn}
           onGoogleSignOut={handleGoogleSignOut}
           onExitGuestToLogin={handleExitGuestToLogin}
@@ -1703,8 +2265,13 @@ export default function App() {
           onCreateRoom={handleCreateRoom}
           onJoinRoom={handleJoinRoom}
           onOpenCinemaCut={() => setViewMode('cinema')}
-          onOpenShop={() => handleOpenShop(lobbyFighterId, selectedSkin)}
+          onOpenShop={(fid, sid) => handleOpenShop(fid ?? lobbyFighterId, sid ?? selectedSkin, 'skins')}
+          onOpenEmotes={() => handleOpenShop(lobbyFighterId, selectedSkin, 'emotes')}
           onOpenHudCustomizer={() => setHudCustomizerOpen(true)}
+          onOpenFriends={() => setFriendsModalOpen(true)}
+          onOpenLeaderboard={() => setLeaderboardModalOpen(true)}
+          friendBadgeCount={socialBadgeCount}
+          stagePaused={anyModalOpen}
         />
       ) : room.phase === 'lobby' ? (
         <TekkenPickScreen
@@ -1742,19 +2309,31 @@ export default function App() {
           onSelectMap={(mapId: MapId) => sendMsg({ type: 'room:selectMap', mapId })}
           onVoteMap={(mapId: MapId) => sendMsg({ type: 'room:voteMap', mapId })}
           onSelectMode={(gameMode: GameModeId) => sendMsg({ type: 'room:selectMode', gameMode })}
+          onSetRounds={(winsToWin: 1 | 2 | 3) => sendMsg({ type: 'room:setRounds', winsToWin })}
           onToggleReady={(ready: boolean) => sendMsg({ type: 'room:setReady', ready })}
-          onStartNow={() => sendMsg({ type: 'room:startNow' })}
+          onStartNow={() => sendMsg({ type: 'room:startVote' })}
           onOpenShop={handleOpenShop}
+          onOpenFriends={() => setFriendsModalOpen(true)}
+          friendBadgeCount={socialBadgeCount}
           onOpenAdminMonitor={() => setShowAdminMonitor(true)}
           onGoogleSignIn={handleGoogleSignIn}
           onLeave={handleLeave}
+          stagePaused={anyModalOpen}
+        />
+      ) : room.phase === 'mapVote' ? (
+        <MapVoteScreen
+          room={room}
+          playerId={playerId}
+          onVoteMap={(mapId: MapId) => sendMsg({ type: 'room:voteMap', mapId })}
         />
       ) : (
-        <div className="fixed inset-0 w-full h-[100dvh] overflow-hidden animate-fade-in">
+        <div className="fixed inset-0 w-full h-full overflow-hidden animate-fade-in">
           <ArenaViewport
             mapId={room.mapId}
             roomPhase={room.phase}
             roomCountdown={room.countdown}
+            roomWinnerId={room.winnerId}
+            roomRoundWinnerId={room.roundWinnerId}
             playerId={playerId}
             targetId={targetId}
             lockOnEnabled={lockOnEnabled}
@@ -1770,6 +2349,7 @@ export default function App() {
             aimPreviewRef={aimPreviewRef}
             cursorWorldRef={cursorWorldRef}
             isLocalMatch={isLocalMatch}
+            qualityPreset={qualityPreset}
             onPerfStats={handlePerfStats}
             onCanvasAttack={handleCanvasAttack}
             onCancelAim={handleCancelAim}
@@ -1834,9 +2414,15 @@ export default function App() {
             onTrainingConfig={handleTrainingConfig}
             onDebugAction={handleAwakeningDebug}
             onOpenAdminMonitor={handleOpenAdminMonitor}
+            onSelectMode={(gameMode: GameModeId) => sendMsg({ type: 'room:selectMode', gameMode })}
+            onSetRounds={(winsToWin: 1 | 2 | 3) => sendMsg({ type: 'room:setRounds', winsToWin })}
             onRematch={handleRematch}
             onLeave={handleLeave}
             hudLayout={activeHudLayout}
+            equippedEmotes={equippedEmotes}
+            onEmote={handleEmote}
+            qualityPreset={qualityPreset}
+            onChangeQualityPreset={handleChangeQualityPreset}
           />
           <DomainCutInOverlay banner={domainCutIn} />
           {room.phase === 'combat' &&
@@ -1891,8 +2477,13 @@ export default function App() {
         equippedSkinId={selectedSkin}
         initialFighterId={shopModal.fighterId}
         initialSkinId={shopModal.skinId}
+        initialTab={shopModal.tab ?? 'skins'}
+        unlockedEmotes={unlockedEmotes}
+        equippedEmotes={equippedEmotes}
         onPurchase={handlePurchaseSkin}
         onEquip={handleEquipSkin}
+        onPurchaseEmote={handlePurchaseEmote}
+        onEquipEmoteSlot={handleEquipEmoteSlot}
         onClose={() => setShopModal({ open: false })}
       />
       <CommandConsoleModal
@@ -1913,6 +2504,58 @@ export default function App() {
         isCloudSynced={Boolean(cloudUser)}
         onSave={handleSaveHudLayout}
         onClose={() => setHudCustomizerOpen(false)}
+      />
+      <FriendsModal
+        open={friendsModalOpen}
+        myProfile={cloudUser}
+        friends={friendsList}
+        incomingRequests={incomingFriendReqs}
+        outgoingRequests={outgoingFriendReqs}
+        leaderboardEntries={leaderboardEntries}
+        currentRoom={room}
+        selectedMode={selectedMode}
+        isGoogleSignedIn={Boolean(cloudUser)}
+        onGoogleSignIn={handleGoogleSignIn}
+        onSendFriendRequest={handleSendFriendReq}
+        onAddFriendByName={handleAddFriendByName}
+        onRespondFriendRequest={handleRespondFriendReq}
+        onRemoveFriend={handleRemoveFriend}
+        onInviteFriend={handleInviteFriend}
+        onAskToJoinFriend={handleAskToJoinFriend}
+        onClose={() => setFriendsModalOpen(false)}
+      />
+      <LeaderboardModal
+        open={leaderboardModalOpen}
+        entries={leaderboardEntries}
+        myUid={cloudUser?.uid}
+        friendUids={friendUids}
+        pendingOutgoingUids={pendingOutgoingFriendUids}
+        isGoogleSignedIn={Boolean(cloudUser)}
+        onAddFriend={async (entry) => {
+          await handleSendFriendReq({ uid: entry.uid, displayName: entry.displayName });
+        }}
+        onGoogleSignIn={handleGoogleSignIn}
+        onClose={() => setLeaderboardModalOpen(false)}
+      />
+      <InviteToastBanner
+        invites={incomingRoomInvites}
+        onAcceptInvite={handleAcceptRoomInvite}
+        onDeclineInvite={handleDeclineRoomInvite}
+      />
+      <PermanentNameModal
+        open={mustLockPermanentName}
+        profile={cloudUser}
+        onSubmitName={handleLockPermanentName}
+        onSignOut={handleGoogleSignOut}
+      />
+      <LandscapeLockGate
+        active={isPortrait}
+        isAdminOpen={showAdminMonitor}
+      />
+      <TutorialModal
+        open={tutorialModalOpen}
+        onClose={() => setTutorialModalOpen(false)}
+        onCompleteTutorial={handleCompleteTutorial}
       />
     </main>
   );

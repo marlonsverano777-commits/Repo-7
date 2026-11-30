@@ -18,9 +18,9 @@ export default defineConfig(() => {
           name: 'KOOPAL CLASH',
           short_name: 'KOOPAL',
           description: 'Choreographed 3D five-fighter anime action battle with deterministic damage phases, parries, and stylized eliminations.',
-          theme_color: '#070b14',
-          background_color: '#070b14',
-          display: 'fullscreen',
+          theme_color: '#cfd9e6',
+          background_color: '#cfd9e6',
+          display: 'standalone',
           orientation: 'any',
           start_url: '/',
           scope: '/',
@@ -47,7 +47,7 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
+          maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
           navigateFallbackDenylist: [/^\/api\//, /^\/ws/],
         },
         devOptions: {

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import {
   Check,
   ChevronLeft,
@@ -9,10 +9,11 @@ import {
   Flame,
   Lock,
   LogOut,
-  MapPin,
   ShieldCheck,
   ShoppingBag,
+  Sparkles,
   Swords,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -22,7 +23,6 @@ import {
   GAME_MODES,
   GAME_MODE_BY_ID,
   GameModeId,
-  MAPS,
   MapId,
   RoomChatMessage,
   RoomState,
@@ -32,17 +32,20 @@ import {
   getFighterSkinMeta,
 } from '../shared/gameData.ts';
 import { AWAKENING_CONFIG } from '../shared/awakeningConfig.ts';
+import { resolveSkinVfxPalette } from '../shared/skinVfxPalettes.ts';
 import { DOMAIN_CONFIGS } from '../game/domainLogic.ts';
 import { TekkenStagePreview } from './TekkenStagePreview.tsx';
+import { FighterSpiderRadar } from './FighterSpiderRadar.tsx';
+import { FighterLockBadge } from './FighterLockBadge.tsx';
 import { SkillDemoPreview, SkillDemoTab } from './SkillDemoPreview.tsx';
 import { FullscreenControls } from './FullscreenControls.tsx';
 import { MusicToggleButton } from './MusicToggleButton.tsx';
 import { RoomChatBox } from './RoomChatBox.tsx';
-import { usePWAInstall } from '../hooks/usePWAInstall.ts';
 import { soundEngine } from '../game/soundEngine.ts';
 import type { GuestSession, UserAccount } from '../game/accountStore.ts';
 import type { CloudUserProfile } from '../game/firebaseUsers.ts';
 import { getSkinPrice, isSkinUnlocked } from '../game/shopLogic.ts';
+import { enterFullscreenForPlay } from '../hooks/usePWAInstall.ts';
 
 interface TekkenPickScreenProps {
   room: RoomState;
@@ -63,16 +66,22 @@ interface TekkenPickScreenProps {
   onSendChat: (text: string) => void;
   onSelectFighter: (fighterId: FighterId) => void;
   onSelectSkin: (skinId: SkinId) => void;
-  onSelectMap: (mapId: MapId) => void;
+  onSelectMap?: (mapId: MapId) => void;
   onVoteMap?: (mapId: MapId) => void;
   onSelectMode?: (gameMode: GameModeId) => void;
+  onSetRounds?: (winsToWin: 1 | 2 | 3) => void;
   onToggleReady: (ready: boolean) => void;
   onStartNow: () => void;
   onOpenShop: (initialFighterId?: FighterId, initialSkinId?: SkinId) => void;
+  onOpenFriends?: () => void;
+  friendBadgeCount?: number;
   onOpenAdminMonitor: () => void;
   onGoogleSignIn?: () => void;
   onLeave: () => void;
+  stagePaused?: boolean;
 }
+
+const toHex = (hexNum: number): string => `#${hexNum.toString(16).padStart(6, '0')}`;
 
 export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
   room,
@@ -93,21 +102,22 @@ export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
   onSendChat,
   onSelectFighter,
   onSelectSkin,
-  onSelectMap,
-  onVoteMap,
   onSelectMode,
+  onSetRounds,
   onToggleReady,
   onStartNow,
   onOpenShop,
+  onOpenFriends,
+  friendBadgeCount = 0,
   onOpenAdminMonitor,
   onGoogleSignIn,
   onLeave,
+  stagePaused = false,
 }) => {
   const [copied, setCopied] = useState(false);
   const [skillsDrawerOpen, setSkillsDrawerOpen] = useState(false);
-  const [modeModalOpen, setModeModalOpen] = useState(false);
   const [demoTab, setDemoTab] = useState<SkillDemoTab>('m1');
-  const { enterFullscreen } = usePWAInstall();
+  const [impactPulseSeq, setImpactPulseSeq] = useState(0);
 
   const me = room.players.find((p) => p.playerId === playerId);
   const myFighterId: FighterId = me?.fighterId ?? 'jm';
@@ -116,10 +126,17 @@ export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
     ? candidateSkin
     : 'classic';
   const mySpec = FIGHTER_BY_ID[myFighterId];
+  const skinPal = resolveSkinVfxPalette(myFighterId, mySkinId);
+  const accentHex = toHex(skinPal.primaryHex);
+  const glowHex = toHex(skinPal.additiveHex);
   const isHost = room.hostId === playerId;
   const canStart = room.isSoloPractice || room.isTrainingMode || room.players.length >= 2;
   const baseCoins = cloudUser?.coins ?? account?.coins ?? guestSession?.coins ?? null;
   const displayCoins = baseCoins !== null ? baseCoins + bonusCoins : bonusCoins > 0 ? bonusCoins : null;
+
+  const triggerImpact = useCallback(() => {
+    setImpactPulseSeq((v) => v + 1);
+  }, []);
 
   const cycleSkin = (dir: -1 | 1) => {
     soundEngine.unlock();
@@ -135,6 +152,7 @@ export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
     const idx = Math.max(0, unlockedForFighter.indexOf(mySkinId));
     const nextIdx = (idx + dir + unlockedForFighter.length) % unlockedForFighter.length;
     onSelectSkin(unlockedForFighter[nextIdx]);
+    triggerImpact();
   };
 
   const copyInvite = async () => {
@@ -151,30 +169,83 @@ export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
     }
   };
 
-  const triggerMobileFs = () => {
-    if (window.matchMedia('(pointer: coarse)').matches) {
-      void enterFullscreen(true);
-    }
-  };
-
   const activeModeLabel = room.isTrainingMode
-    ? 'Training'
-    : GAME_MODE_BY_ID[room.gameMode]?.shortLabel ?? 'Classic FFA';
+    ? 'TRAINING'
+    : GAME_MODE_BY_ID[room.gameMode]?.shortLabel ?? 'CLASSIC FFA';
+
+  const skillChips = [
+    { tab: 'm1' as const, key: 'M1', name: mySpec.m1Combo.stepNames[0] },
+    { tab: 'skill1' as const, key: '1', name: mySpec.abilities[2].name },
+    { tab: 'skill2' as const, key: '2', name: mySpec.abilities[3].name },
+    { tab: 'ultimate' as const, key: '3', name: mySpec.abilities[4].name },
+    { tab: 'awakening' as const, key: 'ORB', name: AWAKENING_CONFIG.AWAKENED_KITS[myFighterId].awakenedTitle },
+    { tab: 'domain' as const, key: 'V', name: DOMAIN_CONFIGS[myFighterId].domainName },
+  ];
 
   return (
-    <div className="h-[100dvh] w-full max-w-[100dvw] bg-[#cdd8e6] text-slate-900 flex flex-col justify-between px-2 py-1.5 sm:px-4 sm:py-2.5 overflow-hidden safe-area-pad animate-screen-enter">
-      {/* Semi-Light Mist-Slate Studio Spotlight Backdrop */}
+    <div className="fixed inset-0 w-full h-full bg-[#cdd8e6] text-slate-900 flex flex-col justify-between px-1.5 py-1 sm:px-4 sm:py-2.5 overflow-hidden safe-area-pad animate-screen-enter select-none">
+      {/* Dynamic Fighter/Skin Studio Spotlight Backdrop */}
       <div
-        className="pointer-events-none fixed inset-0"
+        className="pointer-events-none fixed inset-0 transition-all duration-500"
         style={{
-          background:
-            'radial-gradient(ellipse 68% 58% at 28% 48%, rgba(251, 191, 36, 0.25), rgba(219, 228, 240, 0.72) 55%, rgba(169, 184, 206, 0.96) 100%)',
+          background: `radial-gradient(ellipse 68% 60% at 44% 48%, ${glowHex}40, rgba(219, 228, 240, 0.72) 55%, rgba(169, 184, 206, 0.96) 100%)`,
         }}
       />
 
-      {/* TIER 1: Slim Top Room Bar + Single-Row P1–P5 Strip */}
-      <div className="relative z-20 w-full max-w-7xl mx-auto flex flex-col gap-1 shrink-0">
-        <div className="flex items-center justify-between gap-1.5 bg-white/92 border border-slate-300/90 rounded-xl px-2.5 py-1.5 shadow-sm">
+      {/* Full-Bleed Interactive 3D Hero Stage */}
+      <div
+        data-testid="stage-preview"
+        className="fixed inset-0 z-0 pointer-events-auto"
+      >
+        <TekkenStagePreview
+          fighterId={myFighterId}
+          skinId={mySkinId}
+          pulseSeq={impactPulseSeq}
+          variant="semi-light"
+          interactive
+          useSelectionPose
+          onTapFighter={() => {
+            soundEngine.unlock();
+            soundEngine.play('uiSelect');
+            triggerImpact();
+          }}
+          paused={stagePaused || skillsDrawerOpen}
+        />
+      </div>
+
+      {/* Crisp Non-Blocking Impact-Frame Flash Overlay on Fighter/Skin/Lock-In */}
+      {impactPulseSeq > 0 && (
+        <div
+          key={impactPulseSeq}
+          data-testid="impact-frame-overlay"
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-[5] animate-impact-frame"
+          style={{
+            background: `radial-gradient(circle at 46% 48%, rgba(255,255,255,0.58) 0%, ${glowHex}36 34%, transparent 72%)`,
+          }}
+        >
+          <svg
+            viewBox="0 0 100 100"
+            preserveAspectRatio="none"
+            className="w-full h-full opacity-55"
+          >
+            <g stroke={accentHex} strokeWidth="0.35">
+              <line x1="50" y1="50" x2="8" y2="6" />
+              <line x1="50" y1="50" x2="92" y2="8" />
+              <line x1="50" y1="50" x2="4" y2="46" />
+              <line x1="50" y1="50" x2="96" y2="52" />
+              <line x1="50" y1="50" x2="10" y2="92" />
+              <line x1="50" y1="50" x2="90" y2="90" />
+              <line x1="50" y1="50" x2="32" y2="4" />
+              <line x1="50" y1="50" x2="68" y2="96" />
+            </g>
+          </svg>
+        </div>
+      )}
+
+      {/* TIER 1: Sleek Floating Top Room Bar + P1–P5 Squad Strip (with Locked Character Portrait Busts on Top of Player IDs) */}
+      <div className="relative z-20 w-full max-w-7xl mx-auto flex flex-col gap-1 shrink-0 pointer-events-none">
+        <div className="pointer-events-auto flex items-center justify-between gap-1 sm:gap-1.5 bg-white/88 backdrop-blur-md border border-slate-300/90 rounded-xl px-2 py-1 sm:px-2.5 sm:py-1.5 shadow-sm">
           <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
             <div className="flex items-center gap-1.5 shrink-0">
               <span className="text-[9px] font-display font-bold uppercase tracking-wider text-slate-500 hidden sm:inline">
@@ -189,32 +260,97 @@ export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
               <button
                 type="button"
                 onClick={copyInvite}
-                className="ui-interactive min-h-[30px] px-2 py-0.5 rounded-lg bg-slate-100 hover:bg-white border border-slate-300 text-[10px] sm:text-[11px] font-semibold text-slate-800 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                className="ui-interactive min-h-[28px] sm:min-h-[30px] px-2 py-0.5 rounded-lg bg-slate-100 hover:bg-white border border-slate-300 text-[10px] sm:text-[11px] font-semibold text-slate-800 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
               >
                 {copied ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3 text-sky-600" />}
                 <span className="hidden xs:inline sm:inline">{copied ? 'Copied' : 'Invite'}</span>
               </button>
             )}
 
-            {!room.isTrainingMode && (
+            {!room.isSoloPractice && !room.isTrainingMode && onOpenFriends && (
               <button
                 type="button"
+                data-testid="pick-friends-btn"
                 onClick={() => {
-                  if (onSelectMode && isHost) {
-                    soundEngine.play('uiClick');
-                    setModeModalOpen(true);
-                  }
+                  soundEngine.unlock();
+                  soundEngine.play('uiSelect');
+                  onOpenFriends();
                 }}
-                className={`min-h-[30px] px-2 py-0.5 rounded-lg border text-[10px] font-display font-bold uppercase flex items-center gap-1 whitespace-nowrap truncate ${
-                  isHost && onSelectMode
-                    ? 'bg-amber-100 hover:bg-amber-200 border-amber-400 text-amber-900 cursor-pointer'
-                    : 'bg-slate-100 border-slate-300 text-slate-700 cursor-default'
-                }`}
-                title={isHost ? 'Change Game Mode' : activeModeLabel}
+                className="relative ui-interactive min-h-[28px] sm:min-h-[30px] px-2 py-0.5 rounded-lg bg-sky-50 hover:bg-sky-100 border border-sky-300 text-[10px] sm:text-[11px] font-display font-bold text-sky-800 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                title="Invite Friends"
               >
-                <Swords className="w-3 h-3 shrink-0" />
-                <span className="truncate">{activeModeLabel}</span>
+                <Users className="w-3 h-3 shrink-0" />
+                <span className="hidden md:inline">Friends</span>
+                {friendBadgeCount > 0 && (
+                  <span className="px-1 rounded-full bg-rose-500 text-white font-mono-num text-[8px] font-black">
+                    {friendBadgeCount}
+                  </span>
+                )}
               </button>
+            )}
+
+            {isHost && !room.isTrainingMode && onSelectMode ? (
+              <div className="min-h-[28px] sm:min-h-[30px] px-1.5 rounded-lg bg-amber-50 border border-amber-400 text-slate-900 text-[9.5px] sm:text-[10px] font-display font-bold uppercase flex items-center gap-1 shrink-0">
+                <Swords className="w-3 h-3 text-amber-600 shrink-0" />
+                <select
+                  aria-label="Game Mode"
+                  data-testid="pick-mode-select"
+                  value={room.gameMode}
+                  onChange={(e) => {
+                    soundEngine.unlock();
+                    soundEngine.play('uiSelect');
+                    onSelectMode(e.target.value as GameModeId);
+                  }}
+                  className="bg-transparent font-display font-bold uppercase text-slate-900 focus:outline-none cursor-pointer"
+                >
+                  {GAME_MODES.map((gm) => (
+                    <option key={gm.id} value={gm.id}>
+                      {gm.shortLabel}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <span className="min-h-[28px] sm:min-h-[30px] px-2 py-0.5 rounded-lg bg-slate-100 border border-slate-300 text-slate-700 text-[9.5px] sm:text-[10px] font-display font-bold uppercase flex items-center gap-1 whitespace-nowrap truncate">
+                <Swords className="w-3 h-3 text-amber-600 shrink-0" />
+                <span className="truncate">{activeModeLabel}</span>
+              </span>
+            )}
+
+            {room.gameMode === 'classic' && !room.isTrainingMode && (
+              isHost && onSetRounds ? (
+                <div
+                  data-testid="pick-rounds-selector"
+                  className="hidden sm:flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-100 border border-slate-300 shrink-0"
+                  title="Rounds to Win"
+                >
+                  {([1, 2, 3] as const).map((rCount) => {
+                    const active = room.winsToWin === rCount;
+                    return (
+                      <button
+                        key={rCount}
+                        type="button"
+                        onClick={() => {
+                          soundEngine.unlock();
+                          soundEngine.play('uiSelect');
+                          onSetRounds(rCount);
+                        }}
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-mono-num font-bold cursor-pointer ${
+                          active
+                            ? 'bg-slate-900 text-amber-300'
+                            : 'text-slate-600 hover:text-slate-950'
+                        }`}
+                      >
+                        FT{rCount}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <span className="hidden sm:inline-flex px-1.5 py-0.5 rounded-lg bg-slate-100 border border-slate-300 font-mono-num text-[9.5px] font-bold text-slate-700 shrink-0">
+                  FT{room.winsToWin}
+                </span>
+              )
             )}
           </div>
 
@@ -245,7 +381,7 @@ export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
                   soundEngine.play('uiSelect');
                   onGoogleSignIn();
                 }}
-                className="ui-interactive min-h-[30px] px-2 py-0.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-[10px] font-display font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                className="ui-interactive min-h-[28px] sm:min-h-[30px] px-2 py-0.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-[10px] font-display font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
               >
                 <span className="md:hidden">Link +1,000</span>
                 <span className="hidden md:inline">Link Google Account (+1,000 Coins)</span>
@@ -260,7 +396,7 @@ export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
                 soundEngine.play('uiSelect');
                 onOpenShop(myFighterId, mySkinId);
               }}
-              className="ui-interactive min-h-[30px] px-2 py-0.5 rounded-lg bg-amber-400 hover:bg-amber-300 border border-amber-500/80 text-slate-950 text-[10px] sm:text-[11px] font-display font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              className="ui-interactive min-h-[28px] sm:min-h-[30px] px-2 py-0.5 rounded-lg bg-amber-400 hover:bg-amber-300 border border-amber-500/80 text-slate-950 text-[10px] sm:text-[11px] font-display font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
             >
               <ShoppingBag className="w-3 h-3 shrink-0" />
               <span className="hidden sm:inline">Shop</span>
@@ -271,7 +407,7 @@ export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
                 type="button"
                 data-testid="admin-monitor-btn"
                 onClick={onOpenAdminMonitor}
-                className="ui-interactive min-h-[30px] px-2 py-0.5 rounded-lg bg-white hover:bg-amber-50 border border-amber-400 text-amber-800 text-[10px] sm:text-[11px] font-display font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                className="ui-interactive min-h-[28px] sm:min-h-[30px] px-2 py-0.5 rounded-lg bg-white hover:bg-amber-50 border border-amber-400 text-amber-800 text-[10px] sm:text-[11px] font-display font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
               >
                 <ShieldCheck className="w-3 h-3 shrink-0" />
                 <span className="hidden md:inline">Admin</span>
@@ -305,7 +441,7 @@ export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
                 onLeave();
               }}
               aria-label="Leave Room"
-              className="ui-interactive min-h-[30px] px-2 py-0.5 rounded-lg bg-white/80 hover:bg-rose-50 border border-slate-300 text-[10px] sm:text-[11px] font-semibold text-slate-800 hover:text-rose-700 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              className="ui-interactive min-h-[28px] sm:min-h-[30px] px-2 py-0.5 rounded-lg bg-white/85 hover:bg-rose-50 border border-slate-300 text-[10px] sm:text-[11px] font-semibold text-slate-800 hover:text-rose-700 flex items-center gap-1 cursor-pointer whitespace-nowrap"
             >
               <LogOut className="w-3 h-3 shrink-0" />
               <span className="hidden sm:inline">Leave</span>
@@ -313,42 +449,69 @@ export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
           </div>
         </div>
 
-        {/* Single-Row P1–P5 Player Slots Strip */}
-        <div className="grid grid-cols-5 gap-1">
+        {/* Single-Row P1–P5 Squad Slots Strip with Character Portrait Popping On Top of Player ID when Locked In */}
+        <div
+          data-testid="player-slots-strip"
+          className="pointer-events-auto grid grid-cols-5 gap-1 sm:gap-1.5 pt-4 sm:pt-4 [@media(max-height:430px)]:pt-3"
+        >
           {[0, 1, 2, 3, 4].map((slotIdx) => {
             const p = room.players.find((pl) => pl.slotIndex === slotIdx);
             const fSpec = p ? FIGHTER_BY_ID[p.fighterId] : null;
             const isSelf = p?.playerId === playerId;
+            const isLocked = Boolean(p && p.ready);
             return (
               <div
                 key={slotIdx}
-                className={`rounded-lg px-1.5 sm:px-2 py-1 border transition flex items-center justify-between gap-1 min-w-0 ${
+                data-testid={`player-slot-${slotIdx + 1}`}
+                data-locked={isLocked ? 'true' : 'false'}
+                className={`relative rounded-lg px-1.5 sm:px-2.5 py-1 sm:py-1.5 [@media(max-height:430px)]:py-0.5 border transition flex items-center justify-between gap-1 min-w-0 backdrop-blur-md ${
                   p
-                    ? isSelf
-                      ? 'bg-white border-amber-500 shadow-xs'
-                      : 'bg-white/75 border-slate-300/90'
+                    ? isLocked
+                      ? 'bg-white/95 shadow-sm'
+                      : isSelf
+                      ? 'bg-white/88 border-amber-500 shadow-xs'
+                      : 'bg-white/78 border-slate-300/90'
                     : 'bg-slate-200/55 border-slate-300/60 opacity-70'
                 }`}
+                style={
+                  isLocked && fSpec
+                    ? {
+                        borderColor: fSpec.color,
+                        boxShadow: `0 4px 14px ${fSpec.color}40`,
+                      }
+                    : undefined
+                }
               >
-                <div className="flex items-center gap-1 min-w-0">
+                {/* Locked-in Character Bust popping right ON TOP of Player ID */}
+                {isLocked && p && (
+                  <div className="absolute -top-4 left-1/2 -translate-x-1/2 sm:left-2.5 sm:translate-x-0 sm:-top-5 z-20 pointer-events-none">
+                    <FighterLockBadge
+                      fighterId={p.fighterId}
+                      skinId={p.skinId ?? 'classic'}
+                      size="sm"
+                    />
+                  </div>
+                )}
+
+                <div className={`flex items-center justify-center sm:justify-start gap-1 min-w-0 flex-1 ${isLocked ? 'sm:pl-7 pt-1 sm:pt-0' : ''}`}>
                   <span
                     className="w-1.5 h-3.5 rounded-full shrink-0"
                     style={{ backgroundColor: fSpec?.color ?? '#64748b' }}
                   />
-                  <span className="text-[9px] font-mono-num font-bold text-slate-500 shrink-0">
+                  <span className="text-[9px] sm:text-[10px] font-mono-num font-bold text-slate-600 shrink-0">
                     P{slotIdx + 1}
                   </span>
-                  <span className="text-[10px] sm:text-[11px] font-semibold text-slate-900 truncate">
+                  <span className={`text-[9.5px] sm:text-[11px] font-semibold text-slate-900 truncate ${isLocked ? 'hidden sm:inline' : ''}`}>
                     {p ? p.name : 'Open'}
                   </span>
                 </div>
                 {p && (
                   <span
-                    className={`text-[8px] sm:text-[9px] font-display font-bold shrink-0 ${
-                      p.ready ? 'text-emerald-600' : 'text-amber-600'
+                    className={`hidden sm:inline text-[9px] font-display font-bold shrink-0 ${
+                      isLocked ? 'text-emerald-600' : 'text-amber-600'
                     }`}
                   >
-                    {p.ready ? '✓' : '·'}
+                    {isLocked ? 'LOCKED' : '·'}
                   </span>
                 )}
               </div>
@@ -357,73 +520,66 @@ export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
         </div>
 
         {errorMessage && (
-          <div className="rounded-lg bg-rose-50 border border-rose-300 px-2.5 py-1 text-[10px] text-rose-700 font-medium truncate">
+          <div className="pointer-events-auto rounded-lg bg-rose-50 border border-rose-300 px-2.5 py-1 text-[10px] text-rose-700 font-medium truncate">
             {errorMessage}
           </div>
         )}
       </div>
 
-      {/* TIER 2: Center Stage + Kit/Arena Split */}
-      <div className="relative z-10 w-full max-w-7xl mx-auto my-1 sm:my-1.5 grid grid-cols-1 sm:grid-cols-12 gap-1.5 sm:gap-2.5 items-stretch flex-1 min-h-0">
-        {/* 3D Spotlight Pedestal + Compact Skin Switcher */}
-        <div
-          className="sm:col-span-6 lg:col-span-5 relative rounded-2xl bg-white/92 border overflow-hidden flex flex-col justify-between shadow-md flex-1 sm:flex-initial min-h-[115px] sm:min-h-0"
-          style={{
-            borderColor: `${mySpec.color}88`,
-            backgroundImage: `radial-gradient(circle at 50% 48%, ${mySpec.color}22, rgba(235, 242, 249, 0.92) 74%)`,
-          }}
-        >
-          <div className="relative z-10 px-2.5 pt-2 flex items-start justify-between gap-2 shrink-0">
-            <div className="min-w-0">
-              <div className="text-[9px] sm:text-[10px] font-bold uppercase tracking-wider text-amber-700 truncate">
-                {mySpec.title} · {mySpec.m1Combo.rangeIdentity}
+      {/* TIER 2: Floating Fighter Nameplate + Skin Controls (Left) & Spider-Web Stats + Skills (Right / Compact Lower Portrait) */}
+      <div className="relative z-10 w-full max-w-7xl mx-auto my-0.5 sm:my-1 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-1.5 sm:gap-3 flex-1 min-h-0 pointer-events-none">
+        {/* Left Floating Column: Fighter Title + Skin Switcher (leaves center 3D character completely clear) */}
+        <div className="pointer-events-auto flex flex-col justify-between sm:justify-center gap-1.5 sm:gap-2.5 sm:max-w-[270px] md:max-w-[300px]">
+          <div className="rounded-xl sm:rounded-2xl bg-white/84 backdrop-blur-md border border-slate-300/90 px-2.5 py-1.5 sm:px-3.5 sm:py-2.5 shadow-sm">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[8.5px] sm:text-[10px] font-bold uppercase tracking-wider text-amber-700 truncate">
+                  {mySpec.title} · {mySpec.m1Combo.rangeIdentity}
+                </div>
+                <h2 className="font-display font-bold text-lg sm:text-2xl md:text-3xl text-slate-950 tracking-tight leading-none mt-0.5 truncate">
+                  {mySpec.name}
+                </h2>
               </div>
-              <h2 className="font-display font-bold text-lg sm:text-2xl text-slate-950 tracking-tight leading-none mt-0.5 truncate">
-                {mySpec.name}
-              </h2>
-            </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
-                data-testid="skills-preview-btn"
                 onClick={() => {
                   soundEngine.unlock();
                   soundEngine.play('uiSelect');
-                  setSkillsDrawerOpen(true);
+                  triggerImpact();
                 }}
-                className="ui-interactive btn-shimmer min-h-[30px] px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 border border-amber-500/80 text-slate-950 text-[10px] sm:text-[11px] font-display font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shadow-xs"
+                title="Trigger Pose & Impact Frame"
+                className="ui-interactive w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-amber-400/25 hover:bg-amber-400/45 border border-amber-500/40 text-amber-700 flex items-center justify-center cursor-pointer shrink-0"
               >
-                <Eye className="w-3.5 h-3.5 shrink-0" />
-                <span>SKILLS &amp; 3D</span>
+                <Sparkles className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
               </button>
-              <div className="hidden sm:block text-right text-[9px] font-mono-num font-bold text-slate-700 bg-white/85 px-2 py-0.5 rounded-lg border border-slate-300 leading-tight">
-                <div>HP {mySpec.maxHp}</div>
-                <div className="text-amber-700">STM {mySpec.maxStamina}</div>
-              </div>
+            </div>
+
+            <div className="mt-1.5 flex items-center gap-1.5 text-[9px] sm:text-[10px] font-mono-num font-bold text-slate-700">
+              <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-300">
+                HP {mySpec.maxHp}
+              </span>
+              <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-300 text-amber-800">
+                STM {mySpec.maxStamina}
+              </span>
+              <span className="hidden sm:inline px-1.5 py-0.5 rounded bg-slate-100 border border-slate-300 truncate">
+                {getFighterSkinMeta(myFighterId, mySkinId).name}
+              </span>
             </div>
           </div>
 
-          <div className="w-full flex-1 min-h-0 relative">
-            <TekkenStagePreview
-              fighterId={myFighterId}
-              skinId={mySkinId}
-              variant="semi-light"
-              interactive
-            />
-          </div>
-
+          {/* Floating Skin Switcher */}
           <div
             data-testid="skin-switcher"
-            className="relative z-10 px-2 py-1.5 bg-white/85 border-t border-slate-300/80 flex items-center justify-between gap-1.5 shrink-0"
+            className="rounded-xl bg-white/86 backdrop-blur-md border border-slate-300/90 px-1.5 py-1 sm:px-2 sm:py-1.5 flex items-center justify-between gap-1 shadow-sm"
           >
             <button
               type="button"
               aria-label="Previous Skin"
               onClick={() => cycleSkin(-1)}
-              className="w-7 h-7 rounded-lg bg-slate-200/80 hover:bg-slate-300 text-slate-800 flex items-center justify-center cursor-pointer shrink-0"
+              className="w-6 h-6 sm:w-7 sm:h-7 rounded-md sm:rounded-lg bg-slate-200/80 hover:bg-slate-300 text-slate-800 flex items-center justify-center cursor-pointer shrink-0"
             >
-              <ChevronLeft className="w-3.5 h-3.5" />
+              <ChevronLeft className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
             </button>
 
             <div className="grid grid-cols-3 gap-1 flex-1 min-w-0">
@@ -447,13 +603,14 @@ export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
                       }
                       soundEngine.play('uiSelect');
                       onSelectSkin(sid);
+                      triggerImpact();
                     }}
-                    className={`min-h-[28px] px-1.5 py-0.5 rounded-lg text-[9px] sm:text-[10px] font-display font-bold uppercase border transition cursor-pointer flex items-center justify-center gap-1 truncate ${
+                    className={`min-h-[24px] sm:min-h-[28px] px-1 sm:px-1.5 py-0.5 rounded-md sm:rounded-lg text-[8.5px] sm:text-[10px] font-display font-bold uppercase border transition cursor-pointer flex items-center justify-center gap-1 truncate ${
                       active
                         ? 'text-slate-950 shadow-xs'
                         : unlocked
                         ? 'bg-slate-100 border-slate-300 text-slate-800 hover:bg-white'
-                        : 'bg-slate-100/60 border-slate-300/70 text-slate-500 hover:border-amber-500 hover:text-amber-800'
+                        : 'bg-slate-100/70 border-slate-300/70 text-slate-500 hover:border-amber-500 hover:text-amber-800'
                     }`}
                     style={
                       active
@@ -468,7 +625,7 @@ export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
                     {!unlocked && <Lock className="w-2.5 h-2.5 shrink-0 text-amber-600" />}
                     <span className="truncate">{SKIN_LABELS[sid]}</span>
                     {!unlocked && (
-                      <span className="hidden md:inline font-mono-num text-[8px] text-amber-700 shrink-0">
+                      <span className="hidden lg:inline font-mono-num text-[8px] text-amber-700 shrink-0">
                         {price}
                       </span>
                     )}
@@ -481,47 +638,56 @@ export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
               type="button"
               aria-label="Next Skin"
               onClick={() => cycleSkin(1)}
-              className="w-7 h-7 rounded-lg bg-slate-200/80 hover:bg-slate-300 text-slate-800 flex items-center justify-center cursor-pointer shrink-0"
+              className="w-6 h-6 sm:w-7 sm:h-7 rounded-md sm:rounded-lg bg-slate-200/80 hover:bg-slate-300 text-slate-800 flex items-center justify-center cursor-pointer shrink-0"
             >
-              <ChevronRight className="w-3.5 h-3.5" />
+              <ChevronRight className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
             </button>
           </div>
         </div>
 
-        {/* Right Panel: Compact Combat Kit Summary + Arena Picker */}
-        <div className="sm:col-span-6 lg:col-span-7 flex flex-col justify-between gap-1.5 lg:gap-2 shrink-0 sm:shrink sm:min-h-0">
-          <div className="rounded-2xl bg-white/92 border border-slate-300/90 p-2 lg:p-3 flex flex-col justify-between gap-1.5 shadow-sm">
-            <div className="flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5 text-[9px] sm:text-[10px] font-bold uppercase tracking-wider text-amber-700 truncate">
-                  <Flame className="w-3 h-3 shrink-0" />
-                  <span className="truncate">
-                    {mySpec.passive.name} · Domain: {DOMAIN_CONFIGS[myFighterId].domainName}
-                  </span>
-                </div>
-                <p className="hidden md:block text-[11px] text-slate-600 mt-0.5 line-clamp-1">
-                  {mySpec.passive.shortDesc}
-                </p>
-              </div>
+        {/* Spacer leaving center open on sm+ so 3D hero stands unobstructed */}
+        <div className="flex-1 min-h-[120px] sm:min-h-0" />
 
-              <div className="hidden sm:flex items-center gap-2 text-[9px] font-mono-num text-slate-600 shrink-0">
-                <span>PWR {mySpec.stats.power}</span>
-                <span>SPD {mySpec.stats.speed}</span>
-                <span>DEF {mySpec.stats.defense}</span>
+        {/* Right Floating Intel Card: Spider-Web Radar + Fighter Skills ONLY */}
+        <div className="pointer-events-auto sm:w-[270px] md:w-[310px] lg:w-[345px] [@media(max-height:430px)]:w-[325px] rounded-xl sm:rounded-2xl bg-white/86 backdrop-blur-md border border-slate-300/90 p-2 sm:p-2.5 lg:p-3 [@media(max-height:430px)]:p-1.5 flex flex-col gap-1.5 [@media(max-height:430px)]:gap-1 shadow-sm shrink-0">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1 text-[8.5px] sm:text-[10px] font-bold uppercase tracking-wider text-amber-700 truncate">
+                <Flame className="w-3 h-3 shrink-0" />
+                <span className="truncate">{mySpec.passive.name}</span>
               </div>
+              <p className="hidden md:block [@media(max-height:430px)]:hidden text-[10.5px] text-slate-600 mt-0.5 line-clamp-1">
+                {mySpec.passive.shortDesc}
+              </p>
             </div>
 
-            <div className="grid grid-cols-6 gap-1">
-              {(
-                [
-                  { tab: 'm1', key: 'M1', name: mySpec.m1Combo.stepNames[0] },
-                  { tab: 'skill1', key: '1', name: mySpec.abilities[2].name },
-                  { tab: 'skill2', key: '2', name: mySpec.abilities[3].name },
-                  { tab: 'ultimate', key: '3', name: mySpec.abilities[4].name },
-                  { tab: 'awakening', key: 'ORB', name: AWAKENING_CONFIG.AWAKENED_KITS[myFighterId].awakenedTitle },
-                  { tab: 'domain', key: 'V', name: DOMAIN_CONFIGS[myFighterId].domainName },
-                ] as const
-              ).map((chip) => (
+            <button
+              type="button"
+              data-testid="skills-preview-btn"
+              onClick={() => {
+                soundEngine.unlock();
+                soundEngine.play('uiSelect');
+                setSkillsDrawerOpen(true);
+              }}
+              className="ui-interactive btn-shimmer min-h-[26px] sm:min-h-[30px] [@media(max-height:430px)]:min-h-[24px] px-2 sm:px-2.5 py-0.5 sm:py-1 rounded-lg bg-amber-400 hover:bg-amber-300 border border-amber-500/80 text-slate-950 text-[9.5px] sm:text-[11px] font-display font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 shadow-xs"
+            >
+              <Eye className="w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0" />
+              <span>SKILLS &amp; 3D</span>
+            </button>
+          </div>
+
+          {/* Portrait (< sm) & short landscape (< 430px height) put Spider-Web Radar beside Skill chips; desktop stacks */}
+          <div className="flex sm:flex-col [@media(max-height:430px)]:flex-row items-center sm:items-stretch [@media(max-height:430px)]:items-center gap-1.5 sm:gap-2 [@media(max-height:430px)]:gap-1.5">
+            <div className="shrink-0 flex justify-center [@media(max-height:430px)]:scale-[0.86] [@media(max-height:430px)]:-mx-2 [@media(max-height:430px)]:-my-2">
+              <FighterSpiderRadar
+                stats={mySpec.radarStats}
+                accentColor={accentHex}
+                compact
+              />
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 [@media(max-height:430px)]:grid-cols-2 gap-1 flex-1 min-w-0">
+              {skillChips.map((chip) => (
                 <button
                   key={chip.tab}
                   type="button"
@@ -531,187 +697,21 @@ export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
                     setDemoTab(chip.tab);
                     setSkillsDrawerOpen(true);
                   }}
-                  className="ui-interactive rounded-lg bg-slate-100/90 hover:bg-amber-50 border border-slate-300/80 hover:border-amber-500 px-1.5 py-1 text-left cursor-pointer transition min-w-0"
+                  className="ui-interactive rounded-lg bg-slate-100/90 hover:bg-amber-50 border border-slate-300/80 hover:border-amber-500 px-1.5 py-1 [@media(max-height:430px)]:py-0.5 text-left cursor-pointer transition min-w-0"
                   title={`${chip.key}: ${chip.name}`}
                 >
-                  <div className="text-[8px] font-mono-num font-bold text-amber-700 leading-none">
+                  <div className="text-[7.5px] sm:text-[8px] font-mono-num font-bold text-amber-700 leading-none">
                     {chip.key}
                   </div>
-                  <div className="text-[9px] sm:text-[10px] font-display font-bold text-slate-900 truncate mt-0.5">
+                  <div className="text-[8.5px] sm:text-[10px] font-display font-bold text-slate-900 truncate mt-0.5">
                     {chip.name}
                   </div>
                 </button>
               ))}
             </div>
           </div>
-
-          {/* Stage Voting Selector (6 Maps — Everyone Can Vote) */}
-          <div
-            data-testid="map-voting-panel"
-            className="rounded-2xl bg-white/92 border border-slate-300/90 p-2 lg:p-3 sm:flex-1 sm:min-h-0 flex flex-col justify-between gap-1.5 shadow-sm"
-          >
-            {(() => {
-              const votesMap = room.mapVotes ?? {};
-              const voteCounts: Record<string, number> = {};
-              let totalVotes = 0;
-              for (const mid of Object.values(votesMap)) {
-                voteCounts[mid] = (voteCounts[mid] ?? 0) + 1;
-                totalVotes += 1;
-              }
-              const myVote = votesMap[playerId];
-              return (
-                <>
-                  <div className="flex items-center justify-between gap-2 shrink-0">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <MapPin className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                      <h3 className="font-display text-[10px] sm:text-xs font-bold uppercase tracking-wider text-slate-900 truncate">
-                        Arena Stage · Map Vote
-                      </h3>
-                    </div>
-                    <span
-                      data-testid="map-vote-summary"
-                      className="text-[9px] sm:text-[10px] font-mono-num text-slate-600 shrink-0"
-                    >
-                      {totalVotes > 0 ? `${totalVotes} vote${totalVotes > 1 ? 's' : ''}` : 'Tap to vote'}
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 sm:flex-1 sm:min-h-0">
-                    {MAPS.map((m) => {
-                      const winning = room.mapId === m.id;
-                      const isMyVote = myVote === m.id;
-                      const count = voteCounts[m.id] ?? 0;
-                      const biomeTag =
-                        m.id === 'shibuya'
-                          ? 'Train · Shops'
-                          : m.id === 'obsidian'
-                          ? 'Lava · Forges'
-                          : m.id === 'temple'
-                          ? 'Koi · Dojo'
-                          : m.id === 'meadow'
-                          ? 'Oasis · Ruins'
-                          : m.id === 'grassfield'
-                          ? 'Plain Grass · Orbs'
-                          : 'Corridors · Walls';
-                      return (
-                        <button
-                          key={m.id}
-                          type="button"
-                          data-map-id={m.id}
-                          data-voted={isMyVote ? 'true' : 'false'}
-                          onClick={() => {
-                            soundEngine.unlock();
-                            soundEngine.play('uiSelect');
-                            if (onVoteMap) {
-                              onVoteMap(m.id);
-                            } else {
-                              onSelectMap(m.id);
-                            }
-                          }}
-                          className={`text-left rounded-xl px-2 py-1 lg:p-2 border transition flex flex-col justify-between min-w-0 cursor-pointer ${
-                            winning
-                              ? 'bg-amber-100 border-amber-500 ring-1 ring-amber-400 shadow-xs'
-                              : isMyVote
-                              ? 'bg-sky-50 border-sky-400'
-                              : 'bg-slate-100/80 border-slate-300/80 hover:bg-white'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-1 min-w-0">
-                            <span className="font-display font-bold text-[10px] sm:text-xs text-slate-950 truncate">
-                              {m.name}
-                            </span>
-                            <div className="flex items-center gap-0.5 shrink-0">
-                              {count > 0 && (
-                                <span
-                                  data-testid={`map-votes-${m.id}`}
-                                  className="px-1 rounded bg-slate-900 text-amber-300 font-mono-num text-[8px] font-bold leading-tight"
-                                >
-                                  {count}
-                                </span>
-                              )}
-                              {winning && (
-                                <span className="text-[8px] font-bold text-amber-700 uppercase">
-                                  WIN
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                          <div className="flex items-center justify-between gap-1 mt-0.5 [@media(max-height:430px)]:hidden">
-                            <span className="text-[9px] text-slate-600 truncate">
-                              {biomeTag}
-                            </span>
-                            {isMyVote && (
-                              <span className="text-[7px] font-display font-bold uppercase text-sky-700 shrink-0">
-                                VOTED
-                              </span>
-                            )}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </>
-              );
-            })()}
-          </div>
         </div>
       </div>
-
-      {/* Mode Picker Modal */}
-      {modeModalOpen && onSelectMode && isHost && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-3 animate-fade-in"
-          onClick={() => setModeModalOpen(false)}
-        >
-          <div
-            className="w-full max-w-md rounded-2xl bg-[#e6edf5] border border-slate-300 p-4 shadow-2xl space-y-2.5 animate-modal-pop text-slate-900"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 font-display font-bold text-sm text-slate-950 uppercase">
-                <Swords className="w-4 h-4 text-amber-600" />
-                <span>Select Game Mode</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setModeModalOpen(false)}
-                className="w-8 h-8 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-800 flex items-center justify-center cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="space-y-1.5">
-              {GAME_MODES.map((gm) => {
-                const active = room.gameMode === gm.id;
-                return (
-                  <button
-                    key={gm.id}
-                    type="button"
-                    data-testid={`pick-mode-${gm.id}`}
-                    onClick={() => {
-                      soundEngine.unlock();
-                      soundEngine.play('uiSelect');
-                      onSelectMode(gm.id);
-                      setModeModalOpen(false);
-                    }}
-                    className={`w-full text-left rounded-xl p-2.5 border transition cursor-pointer ${
-                      active
-                        ? 'bg-amber-100 border-amber-500 text-slate-950'
-                        : 'bg-white/80 border-slate-300 text-slate-800 hover:bg-white'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-display font-bold text-xs uppercase">{gm.shortLabel}</span>
-                      <span className="text-[10px] font-mono-num text-amber-700 font-bold">{gm.playersHint}</span>
-                    </div>
-                    <p className="text-[11px] text-slate-600 mt-0.5 leading-snug">{gm.description}</p>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Toggleable SKILLS & PREVIEW Modal */}
       {skillsDrawerOpen && (() => {
@@ -812,7 +812,7 @@ export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
         return (
           <div
             data-testid="skills-preview-drawer"
-            className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-2 sm:p-5 animate-fade-in"
+            className="fixed inset-0 z-50 bg-slate-900/65 flex items-center justify-center p-2 sm:p-5 animate-fade-in"
             onClick={() => setSkillsDrawerOpen(false)}
           >
             <div
@@ -903,8 +903,8 @@ export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
         );
       })()}
 
-      {/* TIER 3: Compact Bottom Roster Dock + Lock In / Start Fight */}
-      <div className="relative z-20 w-full max-w-7xl mx-auto flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-1.5 sm:gap-2 bg-white/92 border border-slate-300/90 rounded-xl sm:rounded-2xl p-1.5 sm:p-2.5 shadow-md shrink-0">
+      {/* TIER 3: Sleek Floating Bottom Roster Dock + Lock In / Start Fight */}
+      <div className="relative z-20 w-full max-w-7xl mx-auto flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-1 sm:gap-2 bg-white/88 backdrop-blur-md border border-slate-300/90 rounded-xl sm:rounded-2xl p-1 sm:p-2 shadow-md shrink-0">
         <div className="grid grid-cols-5 gap-1 sm:gap-1.5 flex-1 min-w-0">
           {FIGHTERS.map((f) => {
             const isSelected = myFighterId === f.id;
@@ -918,21 +918,22 @@ export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
                   soundEngine.unlock();
                   soundEngine.play('uiSelect');
                   onSelectFighter(f.id);
+                  triggerImpact();
                 }}
-                className={`min-h-[40px] sm:min-h-[46px] rounded-xl px-1.5 sm:px-2 py-1 border text-left transition cursor-pointer min-w-0 flex flex-col justify-between ${
+                className={`ui-interactive min-h-[32px] sm:min-h-[44px] rounded-lg sm:rounded-xl px-1 sm:px-2 py-0.5 sm:py-1 border text-left transition cursor-pointer min-w-0 flex flex-col justify-between ${
                   isSelected
                     ? 'bg-amber-50 border-amber-500 ring-1 ring-amber-500 shadow-xs'
                     : 'bg-slate-100/80 border-slate-300/80 hover:bg-white'
                 }`}
               >
                 <div className="w-full h-1 rounded-full" style={{ backgroundColor: f.color }} />
-                <div className="flex items-center justify-between gap-1 mt-0.5 min-w-0">
-                  <span className="font-display font-bold text-[10px] sm:text-xs text-slate-950 truncate">
+                <div className="flex items-center justify-between gap-0.5 sm:gap-1 mt-0.5 min-w-0">
+                  <span className="font-display font-bold text-[9px] sm:text-xs text-slate-950 truncate">
                     {f.name}
                   </span>
                   {pickedBy.length > 0 && (
                     <span
-                      className="text-[8px] font-mono-num font-bold text-slate-950 px-1 rounded shrink-0"
+                      className="text-[7.5px] sm:text-[8px] font-mono-num font-bold text-slate-950 px-1 rounded shrink-0"
                       style={{ backgroundColor: f.color }}
                     >
                       P{pickedBy[0].slotIndex + 1}
@@ -944,16 +945,20 @@ export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
           })}
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
           <button
             type="button"
+            data-testid="lock-in-btn"
             onClick={() => {
               soundEngine.unlock();
               soundEngine.play('uiSelect');
-              triggerMobileFs();
+              if (!me?.ready) {
+                void enterFullscreenForPlay(true);
+              }
+              triggerImpact();
               onToggleReady(!me?.ready);
             }}
-            className={`btn-shimmer flex-1 sm:flex-none min-h-[40px] sm:min-h-[46px] px-3.5 sm:px-5 rounded-xl font-display font-bold text-xs sm:text-sm tracking-wide transition active:scale-95 cursor-pointer whitespace-nowrap ${
+            className={`btn-shimmer flex-1 sm:flex-none min-h-[34px] sm:min-h-[44px] px-3 sm:px-5 rounded-lg sm:rounded-xl font-display font-bold text-[11px] sm:text-sm tracking-wide transition active:scale-95 cursor-pointer whitespace-nowrap ${
               me?.ready
                 ? 'bg-emerald-500 hover:bg-emerald-400 text-white shadow-sm'
                 : 'bg-amber-400 hover:bg-amber-300 border border-amber-500/80 text-slate-950 shadow-sm'
@@ -970,10 +975,10 @@ export const TekkenPickScreen: React.FC<TekkenPickScreenProps> = ({
               onClick={() => {
                 soundEngine.unlock();
                 soundEngine.play('transitionWhoosh');
-                triggerMobileFs();
+                void enterFullscreenForPlay(true);
                 onStartNow();
               }}
-              className="btn-shimmer flex-1 sm:flex-none min-h-[40px] sm:min-h-[46px] px-3.5 sm:px-5 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-white font-display font-bold text-xs sm:text-sm tracking-wide transition active:scale-95 shadow-sm cursor-pointer whitespace-nowrap"
+              className="btn-shimmer flex-1 sm:flex-none min-h-[34px] sm:min-h-[44px] px-3 sm:px-5 rounded-lg sm:rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-white font-display font-bold text-[11px] sm:text-sm tracking-wide transition active:scale-95 shadow-sm cursor-pointer whitespace-nowrap"
             >
               {room.isTrainingMode ? 'START TRAINING' : 'START FIGHT'}
             </button>

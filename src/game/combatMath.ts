@@ -979,7 +979,10 @@ export function resolveProjectileHitRadius(kind: string): number {
   if (kind === 'windBlade') return 2.15;
   if (kind === 'lasso') return 1.95;
   if (kind === 'crescent' || kind === 'tornado' || kind === 'jmBeam') return 1.7;
+  if (kind === 'sniperBeam') return 1.15;
   if (kind === 'magnum' || kind === 'solarRailgun') return 1.05;
+  if (kind === 'pellet') return 0.95;
+  if (kind === 'gunBullet' || kind === 'rifleRound' || kind === 'minigunRound') return 0.9;
   if (kind === 'bullet') return 0.85;
   return 1.2;
 }
@@ -1080,6 +1083,54 @@ export function resolveMapVoteWinner<T extends string>(
   if (topMaps.includes(fallbackMap)) return fallbackMap;
   const idx = Math.floor(Math.max(0, Math.min(0.999999, tieRng())) * topMaps.length);
   return topMaps[idx] ?? fallbackMap;
+}
+
+export function pickRandomMapPool<T extends string>(
+  allMaps: readonly T[],
+  count = 4,
+  rng: () => number = Math.random
+): T[] {
+  const pool = [...allMaps];
+  const limit = Math.min(count, pool.length);
+  for (let i = 0; i < limit; i++) {
+    const remaining = pool.length - i;
+    const j = i + Math.floor(Math.max(0, Math.min(0.999999, rng())) * remaining);
+    const tmp = pool[i];
+    pool[i] = pool[j];
+    pool[j] = tmp;
+  }
+  return pool.slice(0, limit);
+}
+
+export function resolveArenaPoolVoteWinner<T extends string>(
+  mapPool: readonly T[],
+  mapVotes: Record<string, T> | undefined,
+  tieRng: () => number = Math.random
+): T {
+  const safePool = mapPool.length > 0 ? mapPool : (['shibuya'] as T[]);
+  const poolSet = new Set<T>(safePool);
+  const counts = new Map<T, number>();
+  if (mapVotes) {
+    for (const voted of Object.values(mapVotes)) {
+      if (!voted || !poolSet.has(voted)) continue;
+      counts.set(voted, (counts.get(voted) ?? 0) + 1);
+    }
+  }
+  if (counts.size === 0) {
+    const idx = Math.floor(Math.max(0, Math.min(0.999999, tieRng())) * safePool.length);
+    return safePool[idx] ?? safePool[0];
+  }
+  let bestCount = -1;
+  for (const count of counts.values()) {
+    if (count > bestCount) bestCount = count;
+  }
+  const leaders: T[] = [];
+  for (const [m, count] of counts.entries()) {
+    if (count === bestCount) leaders.push(m);
+  }
+  if (leaders.length === 1) return leaders[0];
+  const idx = Math.floor(Math.max(0, Math.min(0.999999, tieRng())) * leaders.length);
+  return leaders[idx] ?? safePool[0];
 }
 
 export const CATACOMB_ZOMBIE_SPAWNS: ReadonlyArray<{ id: string; x: number; z: number }> = [

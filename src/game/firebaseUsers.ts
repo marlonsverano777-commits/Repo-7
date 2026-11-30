@@ -1,10 +1,11 @@
-import { User, signInWithPopup, signOut } from 'firebase/auth';
+import { User, browserLocalPersistence, setPersistence, signInWithPopup, signOut } from 'firebase/auth';
 import {
   Timestamp,
   collection,
   doc,
   getDoc,
   onSnapshot,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -15,8 +16,18 @@ import {
   db,
   googleProvider,
   handleFirestoreError,
+  persistenceReadyPromise,
 } from '../firebase.ts';
+import { syncLeaderboardEntry } from './firebaseSocial.ts';
 import type { FighterId, MapId, SkinId } from '../shared/gameData.ts';
+import {
+  DEFAULT_EQUIPPED_EMOTES,
+  type EmoteId,
+  STARTER_EMOTE_IDS,
+  purchaseEmote,
+  sanitizeEquippedEmotes,
+  sanitizeUnlockedEmotes,
+} from '../shared/emotes.ts';
 import { type CustomHudLayout, sanitizeHudLayout } from '../shared/hudLayout.ts';
 import { STARTING_COINS, sanitizeEquippedSkinsMap } from './accountStore.ts';
 
@@ -25,9 +36,11 @@ import {
   ADMIN_EMAILS,
   GOOGLE_BONUS_COINS,
   MAX_MATCH_HISTORY,
+  MAX_PERMANENT_NAME_LENGTH,
   computeFavoriteFighterFromHistory,
   isAdminEmail,
   shouldGrantGoogleBonus,
+  validatePermanentName,
   type CloudMatchHistoryEntry,
   type CloudUserProfile,
   type OnlineStatus,
@@ -37,8 +50,10 @@ export {
   ADMIN_EMAIL,
   ADMIN_EMAILS,
   MAX_MATCH_HISTORY,
+  MAX_PERMANENT_NAME_LENGTH,
   computeFavoriteFighterFromHistory,
   isAdminEmail,
+  validatePermanentName,
   type CloudMatchHistoryEntry,
   type CloudUserProfile,
   type OnlineStatus,
@@ -95,10 +110,22 @@ export function normalizeCloudUserDoc(id: string, data: Record<string, unknown>)
     statusRaw === 'online' || statusRaw === 'in-match' || statusRaw === 'offline'
       ? statusRaw
       : 'offline';
+  const unlockedEmotes = sanitizeUnlockedEmotes(
+    Array.isArray(data.unlockedEmotes) ? (data.unlockedEmotes as string[]) : null
+  );
+  const equippedEmotes = sanitizeEquippedEmotes(
+    Array.isArray(data.equippedEmotes) ? (data.equippedEmotes as string[]) : null,
+    unlockedEmotes
+  );
+  const nameLocked = Boolean(data.nameLocked);
+  const usernameKey =
+    typeof data.usernameKey === 'string' ? data.usernameKey.slice(0, MAX_PERMANENT_NAME_LENGTH) : '';
   return {
     uid: String(data.uid || id).slice(0, 128),
     email,
     displayName: sanitizeDisplayName(typeof data.displayName === 'string' ? data.displayName : null, email),
+    nameLocked,
+    usernameKey,
     photoURL: String(data.photoURL || '').slice(0, 512),
     role: data.role === 'admin' ? 'admin' : 'player',
     onlineStatus,
@@ -115,11 +142,74 @@ export function normalizeCloudUserDoc(id: string, data: Record<string, unknown>)
       ? data.unlockedSkins.filter((s): s is string => typeof s === 'string' && s.includes(':')).slice(0, 30)
       : [],
     equippedSkins: sanitizeEquippedSkinsMap(data.equippedSkins),
+    unlockedEmotes,
+    equippedEmotes,
     hudLayout: data.hudLayout ? sanitizeHudLayout(data.hudLayout) : undefined,
     matchHistory: parseMatchHistory(data.matchHistory),
     banned: Boolean(data.banned),
     createdAtMs: toMillis(data.createdAt),
     lastLoginMs: toMillis(data.lastLogin),
+  };
+}
+
+const CLOUD_PROFILE_CACHE_KEY = 'sc3d_cloud_profile_v1';
+
+export function loadCachedCloudProfile(expectedUid?: string): CloudUserProfile | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const raw = window.localStorage.getItem(CLOUD_PROFILE_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CloudUserProfile;
+    if (!parsed || typeof parsed.uid !== 'string' || !parsed.uid) return null;
+    if (expectedUid && parsed.uid !== expectedUid) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedCloudProfile(profile: CloudUserProfile | null): void {
+  try {
+    if (typeof window === 'undefined') return;
+    if (!profile) {
+      window.localStorage.removeItem(CLOUD_PROFILE_CACHE_KEY);
+      return;
+    }
+    window.localStorage.setItem(CLOUD_PROFILE_CACHE_KEY, JSON.stringify(profile));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function buildFallbackCloudProfile(user: User): CloudUserProfile {
+  const cached = loadCachedCloudProfile(user.uid);
+  if (cached) return { ...cached, onlineStatus: 'online', lastLoginMs: Date.now() };
+  const resolvedEmail = user.email || user.providerData?.find((p) => p.email)?.email || '';
+  const email = (resolvedEmail || `${user.uid}@koopal.local`).trim().slice(0, 160);
+  return {
+    uid: user.uid,
+    email,
+    displayName: sanitizeDisplayName(user.displayName, email),
+    nameLocked: false,
+    usernameKey: '',
+    photoURL: (user.photoURL || '').slice(0, 512),
+    role: 'player',
+    onlineStatus: 'online',
+    coins: GOOGLE_BONUS_COINS,
+    googleBonusClaimed: true,
+    wins: 0,
+    losses: 0,
+    totalKOs: 0,
+    matchesPlayed: 0,
+    favoriteFighter: 'prime',
+    unlockedSkins: [],
+    equippedSkins: {},
+    unlockedEmotes: [...STARTER_EMOTE_IDS],
+    equippedEmotes: [...DEFAULT_EQUIPPED_EMOTES],
+    matchHistory: [],
+    banned: false,
+    createdAtMs: Date.now(),
+    lastLoginMs: Date.now(),
   };
 }
 
@@ -130,9 +220,15 @@ export async function upsertCloudUserOnLogin(user: User): Promise<CloudUserProfi
   if (existingPromise) {
     return existingPromise;
   }
-  const task = upsertCloudUserOnLoginImpl(user).finally(() => {
-    inFlightUpsertByUid.delete(user.uid);
-  });
+  const task = upsertCloudUserOnLoginImpl(user)
+    .then((profile) => {
+      saveCachedCloudProfile(profile);
+      void syncLeaderboardEntry(profile, 'online', '');
+      return profile;
+    })
+    .finally(() => {
+      inFlightUpsertByUid.delete(user.uid);
+    });
   inFlightUpsertByUid.set(user.uid, task);
   return task;
 }
@@ -160,6 +256,8 @@ async function upsertCloudUserOnLoginImpl(user: User): Promise<CloudUserProfile>
       uid: user.uid,
       email,
       displayName,
+      nameLocked: false,
+      usernameKey: '',
       photoURL,
       role: 'player' as const,
       onlineStatus: 'online' as const,
@@ -172,6 +270,8 @@ async function upsertCloudUserOnLoginImpl(user: User): Promise<CloudUserProfile>
       favoriteFighter: 'prime' as FighterId,
       unlockedSkins: [] as string[],
       equippedSkins: {} as Partial<Record<FighterId, SkinId>>,
+      unlockedEmotes: [...STARTER_EMOTE_IDS],
+      equippedEmotes: [...DEFAULT_EQUIPPED_EMOTES],
       matchHistory: [],
       banned: false,
       createdAt: serverTimestamp(),
@@ -194,8 +294,8 @@ async function upsertCloudUserOnLoginImpl(user: User): Promise<CloudUserProfile>
     const existingCoins = Number.isFinite(Number(existingData.coins))
       ? Math.max(0, Math.round(Number(existingData.coins)))
       : 0;
+    // Never overwrite displayName here: locked names are immutable and unlocked accounts must pick their own name.
     const updatePayload: Record<string, unknown> = {
-      displayName,
       photoURL,
       email,
       onlineStatus: 'online',
@@ -217,10 +317,109 @@ async function upsertCloudUserOnLoginImpl(user: User): Promise<CloudUserProfile>
   }
 }
 
+export async function claimPermanentNameInCloud(
+  profile: CloudUserProfile,
+  desiredName: string
+): Promise<CloudUserProfile> {
+  if (profile.nameLocked) {
+    throw new Error('Your permanent fighter name is already locked and cannot be changed.');
+  }
+  const check = validatePermanentName(desiredName);
+  if (!check.valid) {
+    throw new Error(check.error || 'Invalid fighter name.');
+  }
+  if (!db || !auth?.currentUser || auth.currentUser.uid !== profile.uid) {
+    throw new Error('Please sign in with Google first.');
+  }
+
+  const userRef = doc(db, 'users', profile.uid);
+  const unameRef = doc(db, 'usernames', check.usernameKey);
+  const lbRef = doc(db, 'leaderboard', profile.uid);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const [userSnap, unameSnap, lbSnap] = await Promise.all([
+        tx.get(userRef),
+        tx.get(unameRef),
+        tx.get(lbRef),
+      ]);
+
+      if (!userSnap.exists()) {
+        throw new Error('Account profile not ready yet. Please try again.');
+      }
+      const userData = userSnap.data();
+      if (userData.nameLocked === true) {
+        throw new Error('Your permanent fighter name is already locked and cannot be changed.');
+      }
+      if (unameSnap.exists() && unameSnap.data().uid !== profile.uid) {
+        throw new Error('That name is already taken! Try another name.');
+      }
+
+      const favFighter = sanitizeFighter(userData.favoriteFighter ?? profile.favoriteFighter);
+      const cleanPhoto = String(userData.photoURL ?? profile.photoURL ?? '').slice(0, 512);
+
+      tx.set(unameRef, {
+        usernameKey: check.usernameKey,
+        uid: profile.uid,
+        displayName: check.cleaned,
+        photoURL: cleanPhoto,
+        favoriteFighter: favFighter,
+        createdAt: serverTimestamp(),
+      });
+
+      tx.update(userRef, {
+        displayName: check.cleaned,
+        usernameKey: check.usernameKey,
+        nameLocked: true,
+        lastLogin: serverTimestamp(),
+      });
+
+      if (lbSnap.exists()) {
+        tx.update(lbRef, {
+          displayName: check.cleaned,
+          onlineStatus: 'online',
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(lbRef, {
+          uid: profile.uid,
+          displayName: check.cleaned,
+          photoURL: cleanPhoto,
+          wins: Math.max(0, Math.round(Number(userData.wins ?? profile.wins) || 0)),
+          totalKOs: Math.max(0, Math.round(Number(userData.totalKOs ?? profile.totalKOs) || 0)),
+          matchesPlayed: Math.max(0, Math.round(Number(userData.matchesPlayed ?? profile.matchesPlayed) || 0)),
+          favoriteFighter: favFighter,
+          onlineStatus: 'online',
+          currentRoomCode: '',
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+
+    const updatedProfile: CloudUserProfile = {
+      ...profile,
+      displayName: check.cleaned,
+      usernameKey: check.usernameKey,
+      nameLocked: true,
+      onlineStatus: 'online',
+      lastLoginMs: Date.now(),
+    };
+    saveCachedCloudProfile(updatedProfile);
+    return updatedProfile;
+  } catch (err) {
+    if (err instanceof Error && /already taken|already locked|invalid|not ready|sign in|name must/i.test(err.message)) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.WRITE, `usernames/${check.usernameKey}`);
+  }
+}
+
 export async function signInWithGoogleCloud(): Promise<CloudUserProfile> {
   if (!auth || !db) {
     throw new Error('Firebase configuration missing.');
   }
+  await persistenceReadyPromise;
+  await setPersistence(auth, browserLocalPersistence).catch(() => {});
   const cred = await signInWithPopup(auth, googleProvider);
   return upsertCloudUserOnLogin(cred.user);
 }
@@ -228,7 +427,9 @@ export async function signInWithGoogleCloud(): Promise<CloudUserProfile> {
 export async function syncCloudPresence(
   uid: string,
   onlineStatus: OnlineStatus,
-  favoriteFighter?: FighterId
+  favoriteFighter?: FighterId,
+  profileForLeaderboard?: CloudUserProfile | null,
+  currentRoomCode = ''
 ): Promise<void> {
   if (!db || !auth?.currentUser || auth.currentUser.uid !== uid) return;
   const path = `users/${uid}`;
@@ -242,17 +443,38 @@ export async function syncCloudPresence(
   }
   try {
     await updateDoc(ref, payload);
+    if (profileForLeaderboard) {
+      void syncLeaderboardEntry(
+        {
+          ...profileForLeaderboard,
+          onlineStatus,
+          favoriteFighter: favoriteFighter ?? profileForLeaderboard.favoriteFighter,
+        },
+        onlineStatus,
+        currentRoomCode
+      );
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
 
 export async function signOutCloudUser(uid?: string): Promise<void> {
+  saveCachedCloudProfile(null);
   if (uid && db && auth?.currentUser?.uid === uid) {
     try {
       await updateDoc(doc(db, 'users', uid), {
         onlineStatus: 'offline',
         lastLogin: serverTimestamp(),
+      });
+    } catch {
+      // ignore offline update failure during signOut
+    }
+    try {
+      await updateDoc(doc(db, 'leaderboard', uid), {
+        onlineStatus: 'offline',
+        currentRoomCode: '',
+        updatedAt: serverTimestamp(),
       });
     } catch {
       // ignore offline update failure during signOut
@@ -290,7 +512,7 @@ export async function commitMatchResultToCloud(
       matchHistory: nextHistory,
       lastLogin: serverTimestamp(),
     });
-    return {
+    const updatedProfile: CloudUserProfile = {
       ...profile,
       onlineStatus: 'online',
       coins: profile.coins + earned,
@@ -302,6 +524,9 @@ export async function commitMatchResultToCloud(
       matchHistory: nextHistory,
       lastLoginMs: Date.now(),
     };
+    saveCachedCloudProfile(updatedProfile);
+    void syncLeaderboardEntry(updatedProfile, 'online', '');
+    return updatedProfile;
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -383,6 +608,58 @@ export async function saveHudLayoutInCloud(
     return {
       ...profile,
       hudLayout: cleanLayout,
+      lastLoginMs: Date.now(),
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function purchaseEmoteInCloud(
+  profile: CloudUserProfile,
+  emoteId: EmoteId
+): Promise<CloudUserProfile> {
+  if (!db || !auth?.currentUser || auth.currentUser.uid !== profile.uid || profile.banned) {
+    return profile;
+  }
+  const res = purchaseEmote(profile.coins, profile.unlockedEmotes ?? STARTER_EMOTE_IDS, emoteId);
+  if (!res.ok) return profile;
+  const path = `users/${profile.uid}`;
+  try {
+    await updateDoc(doc(db, 'users', profile.uid), {
+      coins: res.coins,
+      unlockedEmotes: res.unlockedEmotes,
+      lastLogin: serverTimestamp(),
+    });
+    return {
+      ...profile,
+      coins: res.coins,
+      unlockedEmotes: res.unlockedEmotes,
+      lastLoginMs: Date.now(),
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function equipEmotesInCloud(
+  profile: CloudUserProfile,
+  equippedEmotes: readonly EmoteId[]
+): Promise<CloudUserProfile> {
+  const cleanUnlocked = sanitizeUnlockedEmotes(profile.unlockedEmotes);
+  const cleanEquipped = sanitizeEquippedEmotes(equippedEmotes, cleanUnlocked);
+  if (!db || !auth?.currentUser || auth.currentUser.uid !== profile.uid || profile.banned) {
+    return { ...profile, equippedEmotes: cleanEquipped };
+  }
+  const path = `users/${profile.uid}`;
+  try {
+    await updateDoc(doc(db, 'users', profile.uid), {
+      equippedEmotes: cleanEquipped,
+      lastLogin: serverTimestamp(),
+    });
+    return {
+      ...profile,
+      equippedEmotes: cleanEquipped,
       lastLoginMs: Date.now(),
     };
   } catch (err) {
@@ -477,9 +754,70 @@ export async function adminResetUserStats(targetUid: string): Promise<void> {
       favoriteFighter: 'prime',
       unlockedSkins: [],
       equippedSkins: {},
+      unlockedEmotes: [...STARTER_EMOTE_IDS],
+      equippedEmotes: [...DEFAULT_EQUIPPED_EMOTES],
       matchHistory: [],
       lastLogin: serverTimestamp(),
     });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function completeTutorialAndGrantCoins(
+  profile: CloudUserProfile,
+  rewardCoins = 5000
+): Promise<CloudUserProfile> {
+  if (!db || !auth?.currentUser || auth.currentUser.uid !== profile.uid) {
+    return profile;
+  }
+  if (profile.tutorialCompleted || profile.banned) return profile;
+  const nextCoins = profile.coins + rewardCoins;
+  const path = `users/${profile.uid}`;
+  try {
+    await updateDoc(doc(db, 'users', profile.uid), {
+      coins: nextCoins,
+      tutorialCompleted: true,
+      lastLogin: serverTimestamp(),
+    });
+    const updated: CloudUserProfile = {
+      ...profile,
+      coins: nextCoins,
+      tutorialCompleted: true,
+      lastLoginMs: Date.now(),
+    };
+    saveCachedCloudProfile(updated);
+    void syncLeaderboardEntry(updated, 'online', '');
+    return updated;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+    return profile;
+  }
+}
+
+export async function adminUpdateUserStatsAndInventory(
+  targetUid: string,
+  updates: {
+    wins?: number;
+    losses?: number;
+    totalKOs?: number;
+    unlockedSkins?: string[];
+    unlockedEmotes?: EmoteId[];
+  }
+): Promise<void> {
+  if (!db) return;
+  const path = `users/${targetUid}`;
+  const payload: Record<string, unknown> = {
+    lastLogin: serverTimestamp(),
+  };
+  if (updates.wins !== undefined) payload.wins = Math.max(0, Math.round(updates.wins));
+  if (updates.losses !== undefined) payload.losses = Math.max(0, Math.round(updates.losses));
+  if (updates.totalKOs !== undefined) payload.totalKOs = Math.max(0, Math.round(updates.totalKOs));
+  if (updates.unlockedSkins !== undefined) payload.unlockedSkins = updates.unlockedSkins;
+  if (updates.unlockedEmotes !== undefined) payload.unlockedEmotes = updates.unlockedEmotes;
+
+  try {
+    await updateDoc(doc(db, 'users', targetUid), payload);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }

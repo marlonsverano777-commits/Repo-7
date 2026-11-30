@@ -34,6 +34,7 @@ import {
   getObstacleSupportY,
   resolveObstacleCollisions,
 } from '../shared/gameData.ts';
+import { resolveSkinVfxPalette } from '../shared/skinVfxPalettes.ts';
 import {
   canApplyStun,
   computeDamenRangeDamageMultiplier,
@@ -412,6 +413,7 @@ export function spawnAwakeningOrbs(
   helpers: AwakeningHostHelpers,
   force = false
 ): void {
+  if ((room as { gameMode?: string }).gameMode === 'gun_supply_havoc') return;
   if (!force && room.awakeningPhase !== 'PRE_AWAKENING') return;
   const arenaRadius = MAP_BY_ID[room.mapId].arenaRadius;
   const [ptA, ptB] = selectTacticalOrbPair(
@@ -466,12 +468,13 @@ export function awakenActorImmediate(
   actor.silencedTimer = 0;
 
   const kit = AWAKENING_CONFIG.AWAKENED_KITS[actor.fighterId];
+  const pal = resolveSkinVfxPalette(actor.fighterId, actor.skinId);
   if (showBanner) {
     room.awakeningBanner = {
       id: helpers.makeId('aban'),
       text: `${actor.name.toUpperCase()} HAS AWAKENED`,
       subtext: kit.awakenedTitle,
-      colorHex: kit.auraPrimaryHex,
+      colorHex: pal.isDarkCore ? pal.coreHex : pal.primaryHex,
       remaining: AWAKENING_CONFIG.BANNER_DURATION_SEC,
     };
   }
@@ -479,10 +482,11 @@ export function awakenActorImmediate(
     kind: 'awakeningTransform',
     attackerId: actor.playerId,
     fighterId: actor.fighterId,
+    skinId: actor.skinId,
     x: actor.x,
     y: actor.y + 1.1,
     z: actor.z,
-    colorHex: kit.auraPrimaryHex,
+    colorHex: pal.primaryHex,
     hitStopMs: 65,
     callout: `${actor.name.toUpperCase()} HAS AWAKENED!`,
   });
@@ -767,17 +771,19 @@ export function resolveCutsceneClash(
     loser.actionTimer = loserStun;
     loser.actionDuration = loserStun;
 
+    const winPal = resolveSkinVfxPalette(winner.fighterId, winner.skinId);
     helpers.pushEvent(room, {
       kind: 'awakeningClashEnd',
       attackerId: winner.playerId,
       targetId: loser.playerId,
       fighterId: winner.fighterId,
+      skinId: winner.skinId,
       x: (winner.x + loser.x) * 0.5,
       y: 1.45,
       z: 0,
       dirX,
       dirZ: 0,
-      colorHex: AWAKENING_CONFIG.AWAKENED_KITS[winner.fighterId].auraPrimaryHex,
+      colorHex: winPal.primaryHex,
       damage: dmg,
       hitStopMs: AWAKENING_CONFIG.CLASH_HITSTOP_MS,
       callout: `${winner.name.toUpperCase()} OVERPOWERS! +50% DOMAIN`,
@@ -1006,9 +1012,11 @@ export function tickAwakeningRoom(
     return true;
   }
 
+  const isGunHavoc = (room as { gameMode?: string }).gameMode === 'gun_supply_havoc';
   // Check spawn condition during PRE_AWAKENING (exclude Temple NPC Boss from match duel count)
   const aliveActors = room.actors.filter((a) => !a.isKO && !a.isDummy && !a.isNpcBoss);
   if (
+    !isGunHavoc &&
     !room.isTrainingMode &&
     room.awakeningPhase === 'PRE_AWAKENING' &&
     room.initialActorCount > 2
@@ -1029,11 +1037,12 @@ export function tickAwakeningRoom(
     } else {
       room.awakeningCountdown = null;
     }
-  } else if (room.awakeningPhase !== 'PRE_AWAKENING') {
+  } else if (isGunHavoc || room.awakeningPhase !== 'PRE_AWAKENING') {
     room.awakeningCountdown = null;
   }
 
   if (
+    !isGunHavoc &&
     shouldSpawnAwakeningOrbs({
       isTrainingMode: room.isTrainingMode,
       phase: room.awakeningPhase,
@@ -1085,14 +1094,16 @@ export function tickAwakeningRoom(
       for (const { actor, orb } of pickupsThisFrame) {
         orb.active = false;
         orb.fadeTimer = 0;
+        const orbPal = resolveSkinVfxPalette(actor.fighterId, actor.skinId);
         helpers.pushEvent(room, {
           kind: 'awakeningPickup',
           attackerId: actor.playerId,
           fighterId: actor.fighterId,
+          skinId: actor.skinId,
           x: orb.x,
           y: orb.y,
           z: orb.z,
-          colorHex: AWAKENING_CONFIG.AWAKENED_KITS[actor.fighterId].auraPrimaryHex,
+          colorHex: orbPal.primaryHex,
         });
       }
 
@@ -1145,7 +1156,7 @@ export function handleAwakeningDebug(
       awakenActorImmediate(room, p1, helpers, true);
     } else if (room.isTrainingMode) {
       // Allow re-triggering the dramatic awakening surge burst in Training Area
-      const kit = AWAKENING_CONFIG.AWAKENED_KITS[p1.fighterId];
+      const p1Pal = resolveSkinVfxPalette(p1.fighterId, p1.skinId);
       p1.awakeningTransformTimer = AWAKENING_CONFIG.FIRST_TRANSFORM_LOCK_SEC;
       p1.hp = p1.maxHp;
       p1.mana = p1.maxMana;
@@ -1155,10 +1166,11 @@ export function handleAwakeningDebug(
         kind: 'awakeningTransform',
         attackerId: p1.playerId,
         fighterId: p1.fighterId,
+        skinId: p1.skinId,
         x: p1.x,
         y: p1.y + 1.1,
         z: p1.z,
-        colorHex: kit.auraPrimaryHex,
+        colorHex: p1Pal.primaryHex,
         hitStopMs: 65,
         callout: `${p1.name.toUpperCase()} SURGED!`,
       });
@@ -1211,10 +1223,10 @@ export function setupAwakenedAbilityWindup(
   clampedAim: { x: number; z: number } | null,
   helpers: AwakeningHostHelpers
 ): void {
-  const kit = AWAKENING_CONFIG.AWAKENED_KITS[actor.fighterId];
   const ab = getAwakenedAbility(actor.fighterId, slot);
   if (!ab) return;
-  const specColor = kit.auraPrimaryHex;
+  const pal = resolveSkinVfxPalette(actor.fighterId, actor.skinId);
+  const specColor = pal.primaryHex;
   const aimDest = clampedAim ?? {
     x: actor.x + castDirX * Math.min(ab.aimRange ?? 8.5, 7.5),
     z: actor.z + castDirZ * Math.min(ab.aimRange ?? 8.5, 7.5),
@@ -1258,6 +1270,7 @@ export function setupAwakenedAbilityWindup(
       kind: 'cast',
       attackerId: actor.playerId,
       fighterId: actor.fighterId,
+      skinId: actor.skinId,
       x: actor.x,
       y: actor.y + 1.1,
       z: actor.z,
@@ -1371,6 +1384,7 @@ export function setupAwakenedAbilityWindup(
     kind: 'cast',
     attackerId: actor.playerId,
     fighterId: actor.fighterId,
+    skinId: actor.skinId,
     x: actor.x,
     y: actor.y + 1.05,
     z: actor.z,
@@ -1388,7 +1402,6 @@ export function executeAwakenedAbilityImpact(
   slot: 0 | 2 | 3 | 4 | 6,
   helpers: AwakeningHostHelpers
 ): void {
-  const kit = AWAKENING_CONFIG.AWAKENED_KITS[actor.fighterId];
   const ab = getAwakenedAbility(actor.fighterId, slot);
   if (!ab) return;
   helpers.clearActorTelegraph(room, actor);
@@ -1396,7 +1409,9 @@ export function executeAwakenedAbilityImpact(
   const fx = Math.sin(actor.rotY);
   const fz = Math.cos(actor.rotY);
   const arenaRadius = MAP_BY_ID[room.mapId].arenaRadius;
-  const color = kit.auraPrimaryHex;
+  const pal = resolveSkinVfxPalette(actor.fighterId, actor.skinId);
+  const color = pal.primaryHex;
+  const accentColor = pal.secondaryHex;
   const aimPt =
     actor.pendingAimX !== null && actor.pendingAimZ !== null
       ? { x: actor.pendingAimX, z: actor.pendingAimZ }
@@ -1449,11 +1464,12 @@ export function executeAwakenedAbilityImpact(
         kind: 'lightning',
         attackerId: actor.playerId,
         fighterId: 'marjohn',
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 0.2,
         z: actor.z,
         radius: ab.range,
-        colorHex: 0x38bdf8,
+        colorHex: color,
         hitStopMs: 65,
         abilitySlot: 2,
         callout: 'THUNDERHEAD VAULT!',
@@ -1479,6 +1495,7 @@ export function executeAwakenedAbilityImpact(
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: 'marjohn',
+        skinId: actor.skinId,
         x: aimPt.x,
         y: 0.25,
         z: aimPt.z,
@@ -1503,11 +1520,12 @@ export function executeAwakenedAbilityImpact(
       // Empowered Tempest: Buffed sustained supercell storm funnel + suction + wind blades + launch finisher
       const funnelRad = 7.2;
       helpers.damageObstaclesInArea(room, aimPt.x, aimPt.z, funnelRad, ab.damage * 1.6, color);
-      helpers.spawnZone(room, actor, 'cat5Typhoon', aimPt.x, getMapTerrainHeight(room.mapId, aimPt.x, aimPt.z), aimPt.z, funnelRad, 2.6, 0x38bdf8);
+      helpers.spawnZone(room, actor, 'cat5Typhoon', aimPt.x, getMapTerrainHeight(room.mapId, aimPt.x, aimPt.z), aimPt.z, funnelRad, 2.6, color);
       helpers.pushEvent(room, {
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: 'marjohn',
+        skinId: actor.skinId,
         x: aimPt.x,
         y: 0.25,
         z: aimPt.z,
@@ -1546,16 +1564,17 @@ export function executeAwakenedAbilityImpact(
       actor.grounded = false;
       actor.isFlying = false;
       actor.iframeTimer = Math.max(actor.iframeTimer, dur + 0.25);
-      helpers.spawnZone(room, actor, 'typhoonUltimate', actor.x, 0, actor.z, rad, dur + 0.15, 0x22d3ee);
+      helpers.spawnZone(room, actor, 'typhoonUltimate', actor.x, 0, actor.z, rad, dur + 0.15, color);
       helpers.pushEvent(room, {
         kind: 'lightning',
         attackerId: actor.playerId,
         fighterId: 'marjohn',
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 1.5,
         z: actor.z,
         radius: rad,
-        colorHex: 0x22d3ee,
+        colorHex: color,
         abilitySlot: 6,
         hitStopMs: 90,
         callout: 'SKY-HIGH CALAMITY TYPHOON!',
@@ -1576,6 +1595,7 @@ export function executeAwakenedAbilityImpact(
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: 'prime',
+        skinId: actor.skinId,
         x: actor.x + fx * 1.4,
         y: actor.y + 0.25,
         z: actor.z + fz * 1.4,
@@ -1648,6 +1668,7 @@ export function executeAwakenedAbilityImpact(
         attackerId: actor.playerId,
         targetId: grabVictim?.playerId,
         fighterId: 'prime',
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 1.0,
         z: actor.z,
@@ -1675,17 +1696,18 @@ export function executeAwakenedAbilityImpact(
           run: () => {
             const cx = actor.x + bx * 5.2;
             const cz = actor.z + bz * 5.2;
-            helpers.spawnZone(room, actor, 'magmaBranch', cx, 0, cz, 3.2, AWAKENING_CONFIG.PRIME_FISSURE_DURATION, 0xf97316, actor.x + bx * 10.5, actor.z + bz * 10.5);
-            helpers.damageObstaclesInArea(room, cx, cz, 3.8, 35, 0xf97316);
+            helpers.spawnZone(room, actor, 'magmaBranch', cx, 0, cz, 3.2, AWAKENING_CONFIG.PRIME_FISSURE_DURATION, color, actor.x + bx * 10.5, actor.z + bz * 10.5);
+            helpers.damageObstaclesInArea(room, cx, cz, 3.8, 35, color);
             helpers.pushEvent(room, {
               kind: 'shockwave',
               attackerId: actor.playerId,
               fighterId: 'prime',
+              skinId: actor.skinId,
               x: cx,
               y: 0.25,
               z: cz,
               radius: 3.4,
-              colorHex: 0xf97316,
+              colorHex: color,
               abilitySlot: 3,
             });
             for (const t of room.actors) {
@@ -1696,7 +1718,7 @@ export function executeAwakenedAbilityImpact(
               const perp = Math.abs(dx * -bz + dz * bx);
               if (along >= 0.4 && along <= AWAKENING_CONFIG.PRIME_FISSURE_BRANCH_LENGTH && perp <= 2.3) {
                 const calc = helpers.computeDynamicDamage(actor, t, ab.damage * 0.65, 3);
-                if (helpers.applyHit(room, actor, t, calc.dmg, 24, 9.0, bx, bz, 0xf97316, true)) {
+                if (helpers.applyHit(room, actor, t, calc.dmg, 24, 9.0, bx, bz, color, true)) {
                   actor.landedCurrentAction = true;
                 }
               }
@@ -1717,6 +1739,7 @@ export function executeAwakenedAbilityImpact(
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: 'prime',
+        skinId: actor.skinId,
         x: actor.x,
         y: 0.25,
         z: actor.z,
@@ -1739,7 +1762,7 @@ export function executeAwakenedAbilityImpact(
       return;
     }
     if (slot === 6) {
-      // Skybound Meteor Barrage: Leaps skyward, roams freely & rains giant crimson meteor punches below
+      // Skybound Meteor Barrage: Leaps skyward, roams freely & rains giant meteor punches below
       const dur = AWAKENING_CONFIG.PRIME_METEOR_DURATION;
       actor.channelKind = 'prime_meteor';
       actor.channelDuration = dur;
@@ -1756,11 +1779,12 @@ export function executeAwakenedAbilityImpact(
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: 'prime',
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 0.4,
         z: actor.z,
         radius: AWAKENING_CONFIG.PRIME_METEOR_RADIUS,
-        colorHex: 0xf43f5e,
+        colorHex: color,
         abilitySlot: 6,
         hitStopMs: 90,
         callout: 'SKYBOUND METEOR BARRAGE!',
@@ -1772,8 +1796,10 @@ export function executeAwakenedAbilityImpact(
 
   // ====================== 3. DAMEN (High Noon Arsenal) ======================
   if (actor.fighterId === 'damen') {
+    const damenColor = color;
+    const damenAccent = pal.isDarkCore ? pal.secondaryHex : pal.primaryHex;
     if (slot === 0) {
-      // Akimbo Sun-Fire: twin golden tracers with slight aim-assist outside Domain; non-homing ricochet inside Damen Domain
+      // Akimbo Sun-Fire: twin tracers with slight aim-assist outside Domain; non-homing ricochet inside Damen Domain
       const inDamenDomain =
         room.activeDomain?.ownerId === actor.playerId && room.activeDomain.fighterId === 'damen';
       const tgt = inDamenDomain ? null : helpers.findNearestTarget(room, actor, ab.range);
@@ -1786,8 +1812,6 @@ export function executeAwakenedAbilityImpact(
           actor.rotY = ang;
         }
       }
-      const damenColor = actor.skinId === 'ascended' ? 0x18181b : 0xfef08a;
-      const damenAccent = actor.skinId === 'ascended' ? 0x09090b : 0xfacc15;
       const volleyHitCounts = new Map<string, number>();
       for (const spread of [-0.06, 0.06]) {
         const ang = baseYaw + spread;
@@ -1826,9 +1850,7 @@ export function executeAwakenedAbilityImpact(
       return;
     }
     if (slot === 2) {
-      // Phantom Gun-Kata Roll: 360° ring of golden shots (or obsidian shadow shots for Ascended)
-      const damenColor = actor.skinId === 'ascended' ? 0x18181b : 0xfef08a;
-      const damenAccent = actor.skinId === 'ascended' ? 0x09090b : 0xfacc15;
+      // Phantom Gun-Kata Roll: 360° ring of shots matching Damen's skin
       const count = AWAKENING_CONFIG.DAMEN_ROLL_RING_SHOTS;
       const inDamenDomain =
         room.activeDomain?.ownerId === actor.playerId && room.activeDomain.fighterId === 'damen';
@@ -1882,7 +1904,6 @@ export function executeAwakenedAbilityImpact(
       return;
     }
     if (slot === 3) {
-      const damenAccent = actor.skinId === 'ascended' ? 0x09090b : 0xfacc15;
       // Constellation Snare: Hold plants permanent circle Tripwire; Tap fires 3 pull chains
       if (actor.pendingHoldVariant) {
         const cx = actor.pendingAimX ?? actor.x + fx * 4.5;
@@ -1949,9 +1970,7 @@ export function executeAwakenedAbilityImpact(
       return;
     }
     if (slot === 4) {
-      // Empowered High Noon: 9-shot instant spread (or obsidian shadow spread for Ascended)
-      const damenColor = actor.skinId === 'ascended' ? 0x18181b : 0xfef08a;
-      const damenAccent = actor.skinId === 'ascended' ? 0x09090b : 0xfacc15;
+      // Empowered High Noon: 9-shot instant spread matching Damen's skin
       const inDamenDomain =
         room.activeDomain?.ownerId === actor.playerId && room.activeDomain.fighterId === 'damen';
       const volleyHitCounts = new Map<string, number>();
@@ -2019,12 +2038,13 @@ export function executeAwakenedAbilityImpact(
         kind: 'beam',
         attackerId: actor.playerId,
         fighterId: 'damen',
+        skinId: actor.skinId,
         x: actor.x + fx * 1.2,
         y: actor.y + 1.25,
         z: actor.z + fz * 1.2,
         dirX: fx,
         dirZ: fz,
-        colorHex: 0xfacc15,
+        colorHex: damenColor,
         abilitySlot: 6,
         hitStopMs: 85,
         callout: 'INFINITE ARSENAL FAN!',
@@ -2063,19 +2083,20 @@ export function executeAwakenedAbilityImpact(
             kind: 'shockwave',
             attackerId: actor.playerId,
             fighterId: 'khen',
+            skinId: actor.skinId,
             x: sx,
             y: actor.y + 0.9,
             z: sz,
             dirX: fx,
             dirZ: fz,
             radius: 2.8,
-            colorHex: 0xc084fc,
+            colorHex: accentColor,
             abilitySlot: 0,
           });
           for (const t of room.actors) {
             if (t.playerId === actor.playerId || t.isKO) continue;
             if (Math.hypot(t.x - sx, t.z - sz) <= 3.0 && Math.abs(t.y - actor.y) <= 2.4) {
-              helpers.applyHit(room, actor, t, Math.round(ab.damage * 0.55), 8, 2.5, fx, fz, 0xc084fc, false);
+              helpers.applyHit(room, actor, t, Math.round(ab.damage * 0.55), 8, 2.5, fx, fz, accentColor, false);
             }
           }
         },
@@ -2096,6 +2117,7 @@ export function executeAwakenedAbilityImpact(
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: 'khen',
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 0.9,
         z: actor.z,
@@ -2147,6 +2169,7 @@ export function executeAwakenedAbilityImpact(
           kind: 'trap',
           attackerId: actor.playerId,
           fighterId: 'khen',
+          skinId: actor.skinId,
           x: anchorX,
           y: anchorY + 0.4,
           z: anchorZ,
@@ -2188,6 +2211,7 @@ export function executeAwakenedAbilityImpact(
         kind: 'silence',
         attackerId: actor.playerId,
         fighterId: 'khen',
+        skinId: actor.skinId,
         x: actor.x + fx * 1.4,
         y: actor.y + 1.0,
         z: actor.z + fz * 1.4,
@@ -2231,6 +2255,7 @@ export function executeAwakenedAbilityImpact(
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: 'khen',
+        skinId: actor.skinId,
         x: ox + fx * 5.0,
         y: actor.y + 0.5,
         z: oz + fz * 5.0,
@@ -2246,7 +2271,7 @@ export function executeAwakenedAbilityImpact(
       return;
     }
     if (slot === 6) {
-      // Thousand-Shadow Domain: Large dark-violet domain with 6 clones; Khen zooms between clones slashing & stunning!
+      // Thousand-Shadow Domain: Large themed domain with 6 clones; Khen zooms between clones slashing & stunning!
       const autoCenter =
         actor.pendingAimX !== null && actor.pendingAimZ !== null
           ? { x: actor.pendingAimX, z: actor.pendingAimZ }
@@ -2270,16 +2295,17 @@ export function executeAwakenedAbilityImpact(
       actor.channelTargetX = cx;
       actor.channelTargetZ = cz;
       actor.iframeTimer = Math.max(actor.iframeTimer, dur + 0.25);
-      helpers.spawnZone(room, actor, 'khenDomain', cx, 0, cz, rad, dur + 0.2, 0xa855f7);
+      helpers.spawnZone(room, actor, 'khenDomain', cx, 0, cz, rad, dur + 0.2, color);
       helpers.pushEvent(room, {
         kind: 'omnislash',
         attackerId: actor.playerId,
         fighterId: 'khen',
+        skinId: actor.skinId,
         x: cx,
         y: 1.0,
         z: cz,
         radius: rad,
-        colorHex: 0xa855f7,
+        colorHex: color,
         abilitySlot: 6,
         hitStopMs: 85,
         callout: 'THOUSAND-SHADOW DOMAIN!',
@@ -2292,7 +2318,7 @@ export function executeAwakenedAbilityImpact(
   // ====================== 5. JM (Celestial Dragon Ascendant) ======================
   if (actor.fighterId === 'jm') {
     if (slot === 0) {
-      // Ascendant 4-Hit: crescent golden-cyan slashes + mini Kamehameha waves; twin rapid bolts when flying
+      // Ascendant 4-Hit: crescent slashes + mini Kamehameha waves; twin rapid bolts when flying
       if (actor.isFlying) {
         for (const off of [-0.08, 0.08]) {
           const ang = actor.rotY + off;
@@ -2309,7 +2335,7 @@ export function executeAwakenedAbilityImpact(
             vy: -4.2,
             vz: Math.cos(ang) * 26.0,
             rotY: ang,
-            colorHex: 0xfef08a,
+            colorHex: color,
             originX: actor.x,
             originY: actor.y + 1.15,
             originZ: actor.z,
@@ -2332,13 +2358,14 @@ export function executeAwakenedAbilityImpact(
         kind: 'crescentSlash',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: actor.x + fx * 0.75,
         y: actor.y + 1.05,
         z: actor.z + fz * 0.75,
         dirX: fx,
         dirZ: fz,
         radius: isFinisher ? 2.6 : 1.9,
-        colorHex: actor.comboStep % 2 === 0 ? 0x38bdf8 : 0xfef08a,
+        colorHex: actor.comboStep % 2 === 0 ? accentColor : color,
         abilitySlot: 0,
         comboStep: actor.comboStep as 1 | 2 | 3 | 4,
       });
@@ -2356,7 +2383,7 @@ export function executeAwakenedAbilityImpact(
         vx: fx * AWAKENING_CONFIG.JM_WAVE_SPEED,
         vz: fz * AWAKENING_CONFIG.JM_WAVE_SPEED,
         rotY: actor.rotY,
-        colorHex: 0x38bdf8,
+        colorHex: accentColor,
         originX: actor.x,
         originY: actor.y + 1.15,
         originZ: actor.z,
@@ -2371,18 +2398,19 @@ export function executeAwakenedAbilityImpact(
       });
       if (isFinisher) {
         // 4th hit Super Dash Punch: close-range crater + jagged spike crown knocking enemies back
-        helpers.damageObstaclesInArea(room, actor.x + fx * 1.5, actor.z + fz * 1.5, 3.4, 26, 0xfef08a);
+        helpers.damageObstaclesInArea(room, actor.x + fx * 1.5, actor.z + fz * 1.5, 3.4, 26, color);
         helpers.pushEvent(room, {
           kind: 'craterSlam',
           attackerId: actor.playerId,
           fighterId: 'jm',
+          skinId: actor.skinId,
           x: actor.x + fx * 1.2,
           y: actor.y + 0.3,
           z: actor.z + fz * 1.2,
           dirX: fx,
           dirZ: fz,
           radius: 3.6,
-          colorHex: 0xfef08a,
+          colorHex: color,
           abilitySlot: 0,
           comboStep: 4,
           m1Variant: 'heavy',
@@ -2396,7 +2424,7 @@ export function executeAwakenedAbilityImpact(
           const d = Math.hypot(dx, dz);
           if (d <= 3.5 && Math.abs(t.y - actor.y) <= 2.6) {
             const calc = helpers.computeDynamicDamage(actor, t, ab.damage * 0.75, 0);
-            if (helpers.applyHit(room, actor, t, calc.dmg, 24, ab.knockback * 2.1, d > 0.05 ? dx / d : fx, d > 0.05 ? dz / d : fz, 0xfef08a, true, false, false, true, calc.isBackstab)) {
+            if (helpers.applyHit(room, actor, t, calc.dmg, 24, ab.knockback * 2.1, d > 0.05 ? dx / d : fx, d > 0.05 ? dz / d : fz, color, true, false, false, true, calc.isBackstab)) {
               actor.landedCurrentAction = true;
             }
           }
@@ -2434,6 +2462,7 @@ export function executeAwakenedAbilityImpact(
         kind: 'dash',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 1.0,
         z: actor.z,
@@ -2442,20 +2471,21 @@ export function executeAwakenedAbilityImpact(
         originZ,
         dirX: pfx,
         dirZ: pfz,
-        colorHex: 0x38bdf8,
+        colorHex: accentColor,
         abilitySlot: 2,
       });
       helpers.pushEvent(room, {
         kind: 'craterSlam',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: actor.x + pfx * 0.9,
         y: actor.y + 0.3,
         z: actor.z + pfz * 0.9,
         dirX: pfx,
         dirZ: pfz,
         radius: 3.8,
-        colorHex: 0xfef08a,
+        colorHex: color,
         abilitySlot: 2,
         hitStopMs: 65,
         callout: 'INSTANT TRANSMISSION!',
@@ -2465,7 +2495,7 @@ export function executeAwakenedAbilityImpact(
         const d = Math.hypot(t.x - actor.x, t.z - actor.z);
         if (d <= 4.0) {
           const calc = helpers.computeDynamicDamage(actor, t, ab.damage, 2);
-          if (helpers.applyHit(room, actor, t, calc.dmg, ab.staggerDamage, 0.4, pfx, pfz, 0xfef08a, true, false, false, true, true)) {
+          if (helpers.applyHit(room, actor, t, calc.dmg, ab.staggerDamage, 0.4, pfx, pfz, color, true, false, false, true, true)) {
             applyDirectStun(t, 0.72, false);
             t.vx = 0;
             t.vz = 0;
@@ -2476,20 +2506,21 @@ export function executeAwakenedAbilityImpact(
       return;
     }
     if (slot === 3) {
-      // Divine Sanctuary Nova: Slam 1 erupts 10 towering golden-cyan pillars + suspends hit foes mid-air -> Slam 2 spikes them down at crosshair!
+      // Divine Sanctuary Nova: Slam 1 erupts 10 towering pillars + suspends hit foes mid-air -> Slam 2 spikes them down at crosshair!
       const rad = AWAKENING_CONFIG.JM_DIVINE_NOVA_RADIUS;
       actor.mana = clamp(actor.mana + AWAKENING_CONFIG.JM_DIVINE_NOVA_CHI_GAIN, 0, actor.maxMana);
-      helpers.spawnZone(room, actor, 'icePillarNova', actor.x, 0, actor.z, rad, 2.2, 0x38bdf8);
-      helpers.damageObstaclesInArea(room, actor.x, actor.z, rad, 45, 0x38bdf8);
+      helpers.spawnZone(room, actor, 'icePillarNova', actor.x, 0, actor.z, rad, 2.2, accentColor);
+      helpers.damageObstaclesInArea(room, actor.x, actor.z, rad, 45, accentColor);
       helpers.pushEvent(room, {
         kind: 'craterSlam',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 0.3,
         z: actor.z,
         radius: rad,
-        colorHex: 0x38bdf8,
+        colorHex: accentColor,
         abilitySlot: 3,
         isCounter: true,
         hitStopMs: 55,
@@ -2500,7 +2531,7 @@ export function executeAwakenedAbilityImpact(
         const d = Math.hypot(t.x - actor.x, t.z - actor.z);
         if (d <= rad) {
           const calc = helpers.computeDynamicDamage(actor, t, ab.damage * 0.52, 3);
-          if (helpers.applyHit(room, actor, t, calc.dmg, 20, 1.5, d > 0.05 ? (t.x - actor.x) / d : fx, d > 0.05 ? (t.z - actor.z) / d : fz, 0x38bdf8, true)) {
+          if (helpers.applyHit(room, actor, t, calc.dmg, 20, 1.5, d > 0.05 ? (t.x - actor.x) / d : fx, d > 0.05 ? (t.z - actor.z) / d : fz, accentColor, true)) {
             t.y = Math.max(t.y, getMapTerrainHeight(room.mapId, t.x, t.z) + 2.4);
             t.yVel = 4.2;
             t.grounded = false;
@@ -2524,12 +2555,13 @@ export function executeAwakenedAbilityImpact(
         kind: 'beam',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: actor.x + fx * 1.1,
         y: actor.y + 1.25,
         z: actor.z + fz * 1.1,
         dirX: fx,
         dirZ: fz,
-        colorHex: 0xfef08a,
+        colorHex: color,
         hitStopMs: 85,
         abilitySlot: 4,
         callout: 'SOLAR DRAGON BEAM!',
@@ -2538,13 +2570,14 @@ export function executeAwakenedAbilityImpact(
         kind: 'trenchPulse',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: actor.x + fx * 1.1,
         y: actor.y + 0.3,
         z: actor.z + fz * 1.1,
         dirX: fx,
         dirZ: fz,
         radius: ab.range,
-        colorHex: 0xfef08a,
+        colorHex: color,
         abilitySlot: 4,
       });
       let firstSkyTarget: AwakeningActor | null = null;
@@ -2556,7 +2589,7 @@ export function executeAwakenedAbilityImpact(
         const perp = Math.abs(dx * -fz + dz * fx);
         if (along > 0 && along <= ab.range && perp <= 2.9 && Math.abs(t.y - actor.y) <= (actor.isFlying ? 9.5 : 3.2)) {
           const calc = helpers.computeDynamicDamage(actor, t, ab.damage * 0.72, 4);
-          if (helpers.applyHit(room, actor, t, calc.dmg, ab.staggerDamage, actor.isFlying ? 12.0 : 2.5, fx, fz, 0xfef08a, true, false, true, calc.isCrit, calc.isBackstab)) {
+          if (helpers.applyHit(room, actor, t, calc.dmg, ab.staggerDamage, actor.isFlying ? 12.0 : 2.5, fx, fz, color, true, false, true, calc.isCrit, calc.isBackstab)) {
             actor.landedCurrentAction = true;
             if (!firstSkyTarget && !t.isKO) {
               firstSkyTarget = t;
@@ -2595,12 +2628,13 @@ export function executeAwakenedAbilityImpact(
           attackerId: actor.playerId,
           targetId: firstSkyTarget.playerId,
           fighterId: 'jm',
+          skinId: actor.skinId,
           x: firstSkyTarget.x,
           y: firstSkyTarget.y + 1.2,
           z: firstSkyTarget.z,
           dirX: fx,
           dirZ: fz,
-          colorHex: 0xfef08a,
+          colorHex: color,
           abilitySlot: 4,
           comboStep: 1,
           callout: 'SKYWARD UPPERCUT!',
@@ -2624,11 +2658,12 @@ export function executeAwakenedAbilityImpact(
           kind: 'chargeAura',
           attackerId: actor.playerId,
           fighterId: 'jm',
+          skinId: actor.skinId,
           x: actor.x,
           y: actor.y + 1.2,
           z: actor.z,
           radius: 3.4,
-          colorHex: 0x38bdf8,
+          colorHex: accentColor,
           abilitySlot: 6,
           callout: 'CELESTIAL BARRAGE!',
         });
@@ -2649,13 +2684,14 @@ export function executeAwakenedAbilityImpact(
         kind: 'chargeAura',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: actor.x + fx * 0.85,
         y: actor.y + 1.2,
         z: actor.z + fz * 0.85,
         dirX: fx,
         dirZ: fz,
         radius: 4.5,
-        colorHex: 0xfef08a,
+        colorHex: color,
         abilitySlot: 6,
         callout: 'KAMEHAMEHA... CHARGE!',
       });
@@ -2685,6 +2721,9 @@ export function tickAwakenedChannel(
   const kind = actor.channelKind;
   actor.channelTimer = Math.max(0, actor.channelTimer - dt);
   actor.channelTickTimer -= dt;
+  const pal = resolveSkinVfxPalette(actor.fighterId, actor.skinId);
+  const chanPrimary = pal.primaryHex;
+  const chanSecondary = pal.secondaryHex;
 
   // Steering logic for beam / barrage / gun-fan ultimates
   if (
@@ -2734,13 +2773,14 @@ export function tickAwakenedChannel(
         kind: 'beam',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: actor.x + fx * 1.2,
         y: actor.y + 1.3,
         z: actor.z + fz * 1.2,
         dirX: fx,
         dirZ: fz,
         radius: AWAKENING_CONFIG.JM_KAMEHAMEHA_WIDTH,
-        colorHex: 0x38bdf8,
+        colorHex: chanSecondary,
         hitStopMs: 95,
         abilitySlot: 6,
         callout: 'SUPER KAMEHAMEHA!',
@@ -2749,13 +2789,14 @@ export function tickAwakenedChannel(
         kind: 'trenchPulse',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: actor.x + fx * 1.2,
         y: actor.y + 0.3,
         z: actor.z + fz * 1.2,
         dirX: fx,
         dirZ: fz,
         radius: AWAKENING_CONFIG.JM_KAMEHAMEHA_RANGE,
-        colorHex: 0x38bdf8,
+        colorHex: chanSecondary,
         abilitySlot: 6,
       });
       return;
@@ -2773,27 +2814,28 @@ export function tickAwakenedChannel(
           kind: 'trenchPulse',
           attackerId: actor.playerId,
           fighterId: 'jm',
+          skinId: actor.skinId,
           x: actor.x + fx * 1.2,
           y: actor.y + 0.3,
           z: actor.z + fz * 1.2,
           dirX: fx,
           dirZ: fz,
           radius: range,
-          colorHex: 0x38bdf8,
+          colorHex: chanSecondary,
           abilitySlot: 6,
         });
       }
       for (const obs of room.obstacles) {
         if (obs.destroyed || !obs.destructible) continue;
         if (isPointInBeamCorridor(obs.x, obs.z, actor.x, actor.z, fx, fz, range, width + Math.max(obs.halfW, obs.halfD))) {
-          helpers.damageObstacle(room, obs, 999, obs.x, obs.topY * 0.5, obs.z, 0x38bdf8);
+          helpers.damageObstacle(room, obs, 999, obs.x, obs.topY * 0.5, obs.z, chanSecondary);
         }
       }
       for (const t of room.actors) {
         if (t.playerId === actor.playerId || t.isKO) continue;
         if (isPointInBeamCorridor(t.x, t.z, actor.x, actor.z, fx, fz, range, width)) {
           const calc = helpers.computeDynamicDamage(actor, t, 5, 6);
-          if (helpers.applyHit(room, actor, t, calc.dmg, 8, 1.5, fx, fz, 0x38bdf8, false, false, true, true, calc.isBackstab)) {
+          if (helpers.applyHit(room, actor, t, calc.dmg, 8, 1.5, fx, fz, chanSecondary, false, false, true, true, calc.isBackstab)) {
             applyDirectStun(t, 0.45, true);
             actor.landedCurrentAction = true;
           }
@@ -2839,7 +2881,7 @@ export function tickAwakenedChannel(
         vy: (dy / len) * spd,
         vz: (dz / len) * spd,
         rotY: Math.atan2(dx, dz),
-        colorHex: actor.channelStep % 2 === 0 ? 0xfef08a : 0x38bdf8,
+        colorHex: actor.channelStep % 2 === 0 ? chanPrimary : chanSecondary,
         originX: actor.x,
         originY: actor.y + 1.1,
         originZ: actor.z,
@@ -2874,16 +2916,17 @@ export function tickAwakenedChannel(
         actor.pendingAimX !== null && actor.pendingAimZ !== null
           ? { x: actor.pendingAimX, z: actor.pendingAimZ }
           : { x: actor.x + fx * 2.2, z: actor.z + fz * 2.2 };
-      helpers.damageObstaclesInArea(room, actor.x, actor.z, rad, 55, 0xfef08a);
+      helpers.damageObstaclesInArea(room, actor.x, actor.z, rad, 55, chanPrimary);
       helpers.pushEvent(room, {
         kind: 'pillarShatter',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 0.3,
         z: actor.z,
         radius: rad,
-        colorHex: 0xfef08a,
+        colorHex: chanPrimary,
         abilitySlot: 3,
         hitStopMs: 80,
         callout: 'SANCTUARY NOVA SHATTER!',
@@ -2892,11 +2935,12 @@ export function tickAwakenedChannel(
         kind: 'craterSlam',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: spikePt.x,
         y: getMapTerrainHeight(room.mapId, spikePt.x, spikePt.z) + 0.3,
         z: spikePt.z,
         radius: rad * 0.72,
-        colorHex: 0x38bdf8,
+        colorHex: chanSecondary,
         abilitySlot: 3,
       });
       for (const t of room.actors) {
@@ -2912,7 +2956,7 @@ export function tickAwakenedChannel(
             room.obstacles
           );
           const calc = helpers.computeDynamicDamage(actor, t, 18, 3);
-          if (helpers.applyHit(room, actor, t, calc.dmg, 30, 1.8, fx, fz, 0xfef08a, true)) {
+          if (helpers.applyHit(room, actor, t, calc.dmg, 30, 1.8, fx, fz, chanPrimary, true)) {
             t.x = safeSpike.x;
             t.z = safeSpike.z;
             t.y = getMapTerrainHeight(room.mapId, safeSpike.x, safeSpike.z) + 0.32;
@@ -2955,13 +2999,14 @@ export function tickAwakenedChannel(
         kind: 'crescentSlash',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: tgt.x,
         y: tgt.y + 0.9,
         z: tgt.z,
         dirX: fx,
         dirZ: fz,
         radius: 2.4,
-        colorHex: 0xfef08a,
+        colorHex: chanPrimary,
         abilitySlot: 4,
       });
     }
@@ -3041,38 +3086,40 @@ export function tickAwakenedChannel(
       actor.skyComboStep = step + 1;
       if (step === 0 || step === 1) {
         const dmgCalc = helpers.computeDynamicDamage(actor, tgt, 8, 4);
-        helpers.applyHit(room, actor, tgt, dmgCalc.dmg, 10, 0.2, fx, fz, 0xfef08a, false);
+        helpers.applyHit(room, actor, tgt, dmgCalc.dmg, 10, 0.2, fx, fz, chanPrimary, false);
         applyDirectStun(tgt, 0.55, true);
         helpers.pushEvent(room, {
           kind: 'crescentSlash',
           attackerId: actor.playerId,
           fighterId: 'jm',
+          skinId: actor.skinId,
           x: tgt.x,
           y: tgt.y + 0.9,
           z: tgt.z,
           dirX: fx,
           dirZ: fz,
           radius: 2.3,
-          colorHex: step === 0 ? 0xfef08a : 0x38bdf8,
+          colorHex: step === 0 ? chanPrimary : chanSecondary,
           abilitySlot: 4,
           comboStep: (step + 1) as 1 | 2,
           callout: step === 0 ? 'AERIAL PUNCH!' : 'SKY KICK!',
         });
       } else if (step === 2) {
         const dmgCalc = helpers.computeDynamicDamage(actor, tgt, 10, 4);
-        helpers.applyHit(room, actor, tgt, dmgCalc.dmg, 14, 0.3, fx, fz, 0x38bdf8, true);
+        helpers.applyHit(room, actor, tgt, dmgCalc.dmg, 14, 0.3, fx, fz, chanSecondary, true);
         applyDirectStun(tgt, 0.55, true);
         helpers.pushEvent(room, {
           kind: 'beam',
           attackerId: actor.playerId,
           fighterId: 'jm',
+          skinId: actor.skinId,
           x: actor.x + fx * 0.65,
           y: actor.y + 1.0,
           z: actor.z + fz * 0.65,
           dirX: fx,
           dirZ: fz,
           radius: 1.6,
-          colorHex: 0x38bdf8,
+          colorHex: chanSecondary,
           abilitySlot: 4,
           comboStep: 3,
           callout: 'POINT-BLANK KAMEHAMEHA!',
@@ -3086,17 +3133,18 @@ export function tickAwakenedChannel(
         tgt.yVel = 4.6;
         tgt.grounded = false;
         const dmgCalc = helpers.computeDynamicDamage(actor, tgt, 16, 4);
-        helpers.applyHit(room, actor, tgt, dmgCalc.dmg, 24, 3.0, fx, fz, 0xfef08a, true, false, true, true);
+        helpers.applyHit(room, actor, tgt, dmgCalc.dmg, 24, 3.0, fx, fz, chanPrimary, true, false, true, true);
         applyDirectStun(tgt, 0.72, true);
         helpers.pushEvent(room, {
           kind: 'craterSlam',
           attackerId: actor.playerId,
           fighterId: 'jm',
+          skinId: actor.skinId,
           x: tgt.x,
           y: floorY + 0.3,
           z: tgt.z,
           radius: 5.0,
-          colorHex: 0xfef08a,
+          colorHex: chanPrimary,
           abilitySlot: 4,
           isCounter: true,
           hitStopMs: 95,
@@ -3130,16 +3178,17 @@ export function tickAwakenedChannel(
         actor.z = safe.z;
         clampActorToDomainBarrier(room, actor, 0.48);
       }
-      helpers.damageObstaclesInArea(room, cx, cz, rad, isFinal ? 95 : 22, 0xa855f7);
+      helpers.damageObstaclesInArea(room, cx, cz, rad, isFinal ? 95 : 22, chanPrimary);
       helpers.pushEvent(room, {
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: 'khen',
+        skinId: actor.skinId,
         x: cx,
         y: 0.45,
         z: cz,
         radius: isFinal ? rad : rad * 0.7,
-        colorHex: isFinal ? 0xe879f9 : 0xa855f7,
+        colorHex: isFinal ? pal.coreHex : chanPrimary,
         abilitySlot: 6,
         hitStopMs: isFinal ? 95 : 15,
         callout: isFinal ? 'ECLIPSE DOMAIN DETONATION!' : undefined,
@@ -3150,7 +3199,7 @@ export function tickAwakenedChannel(
         if (d <= rad) {
           const dmg = isFinal ? 16 : 6;
           const calc = helpers.computeDynamicDamage(actor, t, dmg, 6);
-          if (helpers.applyHit(room, actor, t, calc.dmg, isFinal ? 36 : 10, isFinal ? 12.0 : -3.5, d > 0.05 ? (t.x - cx) / d : 0, d > 0.05 ? (t.z - cz) / d : 1, 0xa855f7, isFinal, !isFinal, isFinal, true, calc.isBackstab)) {
+          if (helpers.applyHit(room, actor, t, calc.dmg, isFinal ? 36 : 10, isFinal ? 12.0 : -3.5, d > 0.05 ? (t.x - cx) / d : 0, d > 0.05 ? (t.z - cz) / d : 1, chanPrimary, isFinal, !isFinal, isFinal, true, calc.isBackstab)) {
             applyDirectStun(t, isFinal ? 0.75 : 0.45, isFinal);
             actor.landedCurrentAction = true;
           }
@@ -3186,7 +3235,7 @@ export function tickAwakenedChannel(
           vx: Math.sin(ang) * 38.0,
           vz: Math.cos(ang) * 38.0,
           rotY: ang,
-          colorHex: actor.skinId === 'ascended' ? 0x18181b : 0xfef08a,
+          colorHex: chanPrimary,
           originX: actor.x,
           originY: actor.y + 1.25,
           originZ: actor.z,
@@ -3205,11 +3254,10 @@ export function tickAwakenedChannel(
         });
       }
       // Shred obstacles inside fan cone
-      const arsenalHitColor = actor.skinId === 'ascended' ? 0x18181b : 0xfef08a;
       for (const obs of room.obstacles) {
         if (obs.destroyed || !obs.destructible) continue;
         if (isPointInFanCone(obs.x, obs.z, actor.x, actor.z, fx, fz, range, minCos)) {
-          helpers.damageObstacle(room, obs, 32, obs.x, obs.topY * 0.5, obs.z, actor.skinId === 'ascended' ? 0x09090b : 0xfacc15);
+          helpers.damageObstacle(room, obs, 32, obs.x, obs.topY * 0.5, obs.z, chanPrimary);
         }
       }
       // Damage enemies cleanly across the wide fan cone with Damen distance-based damage balancing
@@ -3219,7 +3267,7 @@ export function tickAwakenedChannel(
           const hitDist = Math.hypot(t.x - actor.x, t.z - actor.z);
           const tickBase = (isFinal ? 12 : 4) * computeDamenRangeDamageMultiplier(hitDist);
           const calc = helpers.computeDynamicDamage(actor, t, tickBase, 6);
-          if (helpers.applyHit(room, actor, t, calc.dmg, isFinal ? 22 : 5, isFinal ? 10.5 : 3.2, fx, fz, arsenalHitColor, isFinal, false, true, isFinal, calc.isBackstab)) {
+          if (helpers.applyHit(room, actor, t, calc.dmg, isFinal ? 22 : 5, isFinal ? 10.5 : 3.2, fx, fz, chanPrimary, isFinal, false, true, isFinal, calc.isBackstab)) {
             actor.landedCurrentAction = true;
           }
         }
@@ -3248,7 +3296,7 @@ export function tickAwakenedChannel(
     if (actor.channelTickTimer <= 0) {
       actor.channelTickTimer = 0.2;
       const isFinal = actor.channelTimer <= 0.28;
-      helpers.damageObstaclesInArea(room, actor.x, actor.z, rad, isFinal ? 80 : 18, 0x22d3ee);
+      helpers.damageObstaclesInArea(room, actor.x, actor.z, rad, isFinal ? 80 : 18, chanPrimary);
       for (const t of room.actors) {
         if (t.playerId === actor.playerId || t.isKO) continue;
         const dx = actor.x - t.x;
@@ -3256,7 +3304,7 @@ export function tickAwakenedChannel(
         const d = Math.hypot(dx, dz);
         if (d <= rad) {
           const calc = helpers.computeDynamicDamage(actor, t, isFinal ? 14 : 4, 6);
-          if (helpers.applyHit(room, actor, t, calc.dmg, isFinal ? 30 : 8, isFinal ? 12.0 : -4.5, d > 0.05 ? dx / d : 0, d > 0.05 ? dz / d : 1, 0x22d3ee, isFinal, !isFinal, isFinal, isFinal, calc.isBackstab)) {
+          if (helpers.applyHit(room, actor, t, calc.dmg, isFinal ? 30 : 8, isFinal ? 12.0 : -4.5, d > 0.05 ? dx / d : 0, d > 0.05 ? dz / d : 1, chanPrimary, isFinal, !isFinal, isFinal, isFinal, calc.isBackstab)) {
             actor.landedCurrentAction = true;
             if (isFinal) {
               t.yVel = Math.max(t.yVel, 10.8);
@@ -3276,17 +3324,18 @@ export function tickAwakenedChannel(
       const hitX = actor.x + (isFinal ? 0 : (Math.random() - 0.5) * 2.2);
       const hitZ = actor.z + (isFinal ? 0 : (Math.random() - 0.5) * 2.2);
       const groundY = getMapTerrainHeight(room.mapId, hitX, hitZ);
-      helpers.spawnZone(room, actor, 'meteorCrater', hitX, groundY, hitZ, rad, 1.4, 0xf43f5e);
-      helpers.damageObstaclesInArea(room, hitX, hitZ, rad, isFinal ? 110 : 32, 0xf43f5e);
+      helpers.spawnZone(room, actor, 'meteorCrater', hitX, groundY, hitZ, rad, 1.4, chanPrimary);
+      helpers.damageObstaclesInArea(room, hitX, hitZ, rad, isFinal ? 110 : 32, chanPrimary);
       helpers.pushEvent(room, {
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: 'prime',
+        skinId: actor.skinId,
         x: hitX,
         y: groundY + 0.25,
         z: hitZ,
         radius: isFinal ? rad * 1.35 : rad,
-        colorHex: isFinal ? 0xfef08a : 0xf43f5e,
+        colorHex: isFinal ? pal.coreHex : chanPrimary,
         abilitySlot: 6,
         hitStopMs: isFinal ? 95 : 15,
         callout: isFinal ? 'METEOR CATACLYSM SLAM!' : undefined,
@@ -3296,7 +3345,7 @@ export function tickAwakenedChannel(
         const d = Math.hypot(t.x - hitX, t.z - hitZ);
         if (d <= (isFinal ? rad * 1.25 : rad)) {
           const calc = helpers.computeDynamicDamage(actor, t, isFinal ? 18 : 6, 6);
-          if (helpers.applyHit(room, actor, t, calc.dmg, isFinal ? 36 : 10, isFinal ? 13.5 : 4.0, d > 0.05 ? (t.x - hitX) / d : 0, d > 0.05 ? (t.z - hitZ) / d : 1, 0xf43f5e, isFinal, false, isFinal, true, calc.isBackstab)) {
+          if (helpers.applyHit(room, actor, t, calc.dmg, isFinal ? 36 : 10, isFinal ? 13.5 : 4.0, d > 0.05 ? (t.x - hitX) / d : 0, d > 0.05 ? (t.z - hitZ) / d : 1, chanPrimary, isFinal, false, isFinal, true, calc.isBackstab)) {
             actor.landedCurrentAction = true;
           }
         }
@@ -3312,7 +3361,8 @@ export function tickAwakenedChannel(
       const slamX = isThird ? actor.channelTargetX : actor.x + Math.sin(actor.rotY) * 1.1;
       const slamZ = isThird ? actor.channelTargetZ : actor.z + Math.cos(actor.rotY) * 1.1;
       const slamY = getMapTerrainHeight(room.mapId, slamX, slamZ);
-      helpers.damageObstaclesInArea(room, slamX, slamZ, rad, isThird ? 75 : 35, isThird ? 0xf97316 : 0xf43f5e);
+      const slamColor = isThird ? chanSecondary : chanPrimary;
+      helpers.damageObstaclesInArea(room, slamX, slamZ, rad, isThird ? 75 : 35, slamColor);
       helpers.pushEvent(room, {
         kind: 'asuraSlam',
         attackerId: actor.playerId,
@@ -3322,7 +3372,7 @@ export function tickAwakenedChannel(
         y: slamY + 0.25,
         z: slamZ,
         radius: isThird ? 5.2 : rad,
-        colorHex: isThird ? 0xf97316 : 0xf43f5e,
+        colorHex: slamColor,
         abilitySlot: 7,
         hitStopMs: isThird ? 85 : 35,
         callout: isThird ? 'VOLCANO ERUPTION!' : undefined,
@@ -3333,7 +3383,7 @@ export function tickAwakenedChannel(
         const d = Math.hypot(t.x - slamX, t.z - slamZ);
         if (d <= (isThird ? 5.2 : rad)) {
           const calc = helpers.computeDynamicDamage(actor, t, isThird ? 16 : 12, 7);
-          if (helpers.applyHit(room, actor, t, calc.dmg, 20, isThird ? 11.5 : 7.5, d > 0.05 ? (t.x - slamX) / d : 0, d > 0.05 ? (t.z - slamZ) / d : 1, 0xf97316, true, false, false, isThird, calc.isBackstab)) {
+          if (helpers.applyHit(room, actor, t, calc.dmg, 20, isThird ? 11.5 : 7.5, d > 0.05 ? (t.x - slamX) / d : 0, d > 0.05 ? (t.z - slamZ) / d : 1, slamColor, true, false, false, isThird, calc.isBackstab)) {
             actor.landedCurrentAction = true;
             if (isThird) {
               t.yVel = Math.max(t.yVel, 7.2);
@@ -3369,6 +3419,7 @@ export function tickAwakenedZoneBehavior(
   dt: number,
   helpers: AwakeningHostHelpers
 ): void {
+  const ownerPal = resolveSkinVfxPalette(owner.fighterId, owner.skinId);
   if (z.kind === 'maelstromTornado') {
     for (const target of room.actors) {
       if (target.playerId === z.ownerId || target.isKO) continue;
@@ -3446,6 +3497,7 @@ export function tickAwakenedZoneBehavior(
         kind: 'shockwave',
         attackerId: owner.playerId,
         fighterId: 'marjohn',
+        skinId: owner.skinId,
         x: z.x,
         y: z.y + 0.35,
         z: z.z,
@@ -3493,17 +3545,18 @@ export function tickAwakenedZoneBehavior(
       kind: 'shockwave',
       attackerId: owner.playerId,
       fighterId: 'khen',
+      skinId: owner.skinId,
       x: z.x,
       y: 0.3,
       z: z.z,
       radius: z.radius,
-      colorHex: 0xa855f7,
+      colorHex: ownerPal.primaryHex,
     });
     for (const target of room.actors) {
       if (target.playerId === z.ownerId || target.isKO) continue;
       const d = Math.hypot(target.x - z.x, target.z - z.z);
       if (d <= z.radius) {
-        helpers.applyHit(room, owner, target, 14, 24, 7.5, d > 0.05 ? (target.x - z.x) / d : 0, d > 0.05 ? (target.z - z.z) / d : 1, 0xa855f7, true);
+        helpers.applyHit(room, owner, target, 14, 24, 7.5, d > 0.05 ? (target.x - z.x) / d : 0, d > 0.05 ? (target.z - z.z) / d : 1, ownerPal.primaryHex, true);
       }
     }
   } else if (z.kind === 'magmaBranch') {
@@ -3512,7 +3565,7 @@ export function tickAwakenedZoneBehavior(
       for (const target of room.actors) {
         if (target.playerId === z.ownerId || target.isKO) continue;
         if (Math.hypot(target.x - z.x, target.z - z.z) <= z.radius) {
-          helpers.applyHit(room, owner, target, 4, 8, 1.5, 0, 0, 0xf97316, false);
+          helpers.applyHit(room, owner, target, 4, 8, 1.5, 0, 0, ownerPal.primaryHex, false);
         }
       }
     }

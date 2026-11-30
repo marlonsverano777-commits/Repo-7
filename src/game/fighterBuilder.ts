@@ -9,6 +9,8 @@ import {
   getMapTerrainHeight,
 } from '../shared/gameData.ts';
 import { AWAKENING_CONFIG } from '../shared/awakeningConfig.ts';
+import { resolveSkinVfxPalette } from '../shared/skinVfxPalettes.ts';
+import type { EmoteId } from '../shared/emotes.ts';
 import {
   computeContactShadowTransform,
   dampAngle,
@@ -22,7 +24,17 @@ import {
   createVFXTextureAtlas,
 } from './vfxAtlas.ts';
 
-export type EyeState = 'normal' | 'fierce' | 'shock' | 'ko';
+export type EyeState =
+  | 'normal'
+  | 'fierce'
+  | 'shock'
+  | 'ko'
+  | 'smirk'
+  | 'laugh'
+  | 'cry'
+  | 'yawn'
+  | 'deadpan'
+  | 'glow';
 
 export interface FighterPose {
   x: number;
@@ -162,6 +174,8 @@ export interface FighterRig {
   snareMarkRing: THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>;
   transformFlashTime: number;
   fxAtlas: VFXTextureAtlas;
+  teacupGroup: THREE.Group;
+  broomGroup: THREE.Group;
 }
 
 export function triggerFighterHitFlash(rig: FighterRig, duration = 0.13): void {
@@ -240,21 +254,67 @@ function createAnimeEyeTexture(irisColor: string) {
       return true;
     }
 
+    if (state === 'laugh') {
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 11;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(64, 78, 36, Math.PI * 1.15, Math.PI * 1.85);
+      ctx.stroke();
+      return true;
+    }
+
+    if (state === 'cry') {
+      ctx.fillStyle = '#bae6fd';
+      ctx.beginPath();
+      ctx.ellipse(64, 88, 34, 24, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 10;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(30, 44);
+      ctx.lineTo(92, 66);
+      ctx.lineTo(30, 88);
+      ctx.stroke();
+      return true;
+    }
+
+    if (state === 'yawn' || state === 'deadpan') {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.ellipse(64, 68, 42, state === 'yawn' ? 14 : 18, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.lineWidth = 6;
+      ctx.strokeStyle = '#0f172a';
+      ctx.stroke();
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath();
+      ctx.arc(64, 68, 9, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.lineWidth = 10;
+      ctx.beginPath();
+      ctx.moveTo(20, 52);
+      ctx.lineTo(108, 52);
+      ctx.stroke();
+      return true;
+    }
+
     ctx.fillStyle = '#ffffff';
     ctx.beginPath();
-    ctx.ellipse(64, 64, 46, state === 'shock' ? 48 : 42, 0, 0, Math.PI * 2);
+    ctx.ellipse(64, 64, 46, state === 'shock' ? 48 : state === 'smirk' ? 30 : 42, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.lineWidth = 5;
     ctx.strokeStyle = '#0f172a';
     ctx.stroke();
 
     const irisR = state === 'shock' ? 16 : 26;
-    ctx.fillStyle = irisColor;
+    ctx.fillStyle = state === 'glow' ? '#fde047' : irisColor;
     ctx.beginPath();
     ctx.arc(64, 66, irisR, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = '#090d16';
+    ctx.fillStyle = state === 'glow' ? '#ffffff' : '#090d16';
     ctx.beginPath();
     ctx.arc(64, 68, irisR * 0.5, 0, Math.PI * 2);
     ctx.fill();
@@ -270,7 +330,7 @@ function createAnimeEyeTexture(irisColor: string) {
     ctx.fillStyle = '#0f172a';
     ctx.beginPath();
     ctx.arc(64, 58, 48, Math.PI * 1.05, Math.PI * 1.95);
-    ctx.lineWidth = state === 'fierce' ? 12 : 8;
+    ctx.lineWidth = state === 'fierce' || state === 'smirk' ? 13 : 8;
     ctx.stroke();
     return true;
   };
@@ -316,7 +376,9 @@ export function createArticulatedFighter(
 ): FighterRig {
   const cfg = FIGHTER_BY_ID[id];
   const skinMeta = getFighterSkinMeta(id, skinId);
-  const skinAccentHex = new THREE.Color(skinMeta.accentColor).getHex();
+  const skinPal = resolveSkinVfxPalette(id, skinId);
+  const skinAuraHex = skinPal.isDarkCore ? skinPal.coreHex : skinPal.primaryHex;
+  const skinAccentHex = Number.parseInt(skinMeta.accentColor.replace('#', ''), 16) || skinAuraHex;
   const fxAtlas = createVFXTextureAtlas();
   const root = new THREE.Group();
   scene.add(root);
@@ -1348,6 +1410,34 @@ export function createArticulatedFighter(
   legRObj.rootPivot.position.set(0.13, -0.04, 0);
   hips.add(legRObj.rootPivot);
 
+  // Hidden-by-default Emote Props mounted on Right Hand
+  const teacupGroup = new THREE.Group();
+  teacupGroup.visible = false;
+  const cupPorcelainMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.25, metalness: 0.1 });
+  const teaLiquidMat = new THREE.MeshBasicMaterial({ color: 0x10b981 });
+  const saucer = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.08, 0.02, 12), cupPorcelainMat);
+  saucer.position.set(0, -0.04, 0.12);
+  const cupBody = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.048, 0.08, 12), cupPorcelainMat);
+  cupBody.position.set(0, 0.01, 0.12);
+  const teaTop = new THREE.Mesh(new THREE.CircleGeometry(0.056, 12), teaLiquidMat);
+  teaTop.rotation.x = -Math.PI * 0.5;
+  teaTop.position.set(0, 0.052, 0.12);
+  teacupGroup.add(saucer, cupBody, teaTop);
+  armRObj.endMount.add(teacupGroup);
+
+  const broomGroup = new THREE.Group();
+  broomGroup.visible = false;
+  const broomWoodMat = new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.85 });
+  const broomStrawMat = new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.9 });
+  const broomHandle = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 1.45, 8), broomWoodMat);
+  broomHandle.rotation.x = Math.PI * 0.42;
+  broomHandle.position.set(0, -0.18, 0.42);
+  const broomHead = new THREE.Mesh(new THREE.ConeGeometry(0.14, 0.34, 8), broomStrawMat);
+  broomHead.rotation.x = -Math.PI * 0.08;
+  broomHead.position.set(0, -0.82, 0.62);
+  broomGroup.add(broomHandle, broomHead);
+  armRObj.endMount.add(broomGroup);
+
   let staffGroup: THREE.Group | null = null;
   if (id === 'marjohn') {
     if (isBeggarMarjohn) {
@@ -1551,7 +1641,7 @@ export function createArticulatedFighter(
   const auraRing = new THREE.Mesh(
     new THREE.RingGeometry(isLocalPlayer ? 0.64 : 0.45, isLocalPlayer ? 1.06 : 0.88, 36),
     new THREE.MeshBasicMaterial({
-      color: skinAccentHex,
+      color: skinAuraHex,
       side: THREE.DoubleSide,
       polygonOffset: true,
       polygonOffsetFactor: -4,
@@ -1587,7 +1677,7 @@ export function createArticulatedFighter(
     crownHalo.position.set(0, 1.98, -0.18);
     crownHalo.visible = isSeraphJm;
     const haloMat = new THREE.MeshBasicMaterial({
-      color: 0xfef08a,
+      color: skinPal.coreHex,
       side: THREE.DoubleSide,
     });
     crownHalo.add(
@@ -1672,7 +1762,7 @@ export function createArticulatedFighter(
   const goldenShield = new THREE.Mesh(
     new THREE.IcosahedronGeometry(1.16, 1),
     new THREE.MeshBasicMaterial({
-      color: cfg.hex,
+      color: skinAuraHex,
       wireframe: true,
     })
   );
@@ -1682,7 +1772,7 @@ export function createArticulatedFighter(
     const outerCounterRing = new THREE.Mesh(
       new THREE.RingGeometry(1.12, 1.34, 36),
       new THREE.MeshBasicMaterial({
-        color: 0x06b6d4,
+        color: skinPal.secondaryHex,
         side: THREE.DoubleSide,
       })
     );
@@ -1691,7 +1781,7 @@ export function createArticulatedFighter(
     const innerCounterRing = new THREE.Mesh(
       new THREE.RingGeometry(0.74, 0.92, 32),
       new THREE.MeshBasicMaterial({
-        color: 0xfef08a,
+        color: skinPal.coreHex,
         side: THREE.DoubleSide,
       })
     );
@@ -1708,10 +1798,10 @@ export function createArticulatedFighter(
       const frag = new THREE.Mesh(
         new THREE.OctahedronGeometry(0.15 + (sh % 3) * 0.05, 0),
         new THREE.MeshBasicMaterial({
-          color: sh % 2 === 0 ? 0xf59e0b : 0xfef08a,
+          color: sh % 2 === 0 ? skinPal.additiveHex : skinPal.coreHex,
           transparent: true,
-          opacity: 0.46,
-          blending: THREE.AdditiveBlending,
+          opacity: 0.86,
+          blending: THREE.NormalBlending,
           depthWrite: false,
         })
       );
@@ -1750,7 +1840,7 @@ export function createArticulatedFighter(
     dissolveCloud = new THREE.Points(
       dGeo,
       new THREE.PointsMaterial({
-        color: 0x1e1b4b,
+        color: skinPal.smokeHex,
         map: fxAtlas.smokePuffTex,
         size: 0.42,
         transparent: true,
@@ -1781,7 +1871,7 @@ export function createArticulatedFighter(
       const band = new THREE.Mesh(
         new THREE.TorusGeometry(m.r, 0.018, 6, 32, Math.PI * 1.45),
         new THREE.MeshBasicMaterial({
-          color: 0x0d9488,
+          color: skinPal.secondaryHex,
           side: THREE.DoubleSide,
         })
       );
@@ -1794,7 +1884,7 @@ export function createArticulatedFighter(
       const extraBand = new THREE.Mesh(
         new THREE.TorusGeometry(m.r * 1.32, 0.016, 6, 32, Math.PI * 1.6),
         new THREE.MeshBasicMaterial({
-          color: 0x99f6e4,
+          color: skinPal.coreHex,
           side: THREE.DoubleSide,
         })
       );
@@ -1821,7 +1911,7 @@ export function createArticulatedFighter(
       const vein = new THREE.Mesh(
         createFacetedRidgeGeometry(vs.w, vs.h, vs.l, 4),
         new THREE.MeshBasicMaterial({
-          color: 0xea580c,
+          color: skinPal.primaryHex,
         })
       );
       vein.position.set(vs.pos[0], vs.pos[1], vs.pos[2]);
@@ -1833,7 +1923,7 @@ export function createArticulatedFighter(
     frenzyFlameShell = new THREE.Mesh(
       new THREE.IcosahedronGeometry(0.95, 1),
       new THREE.MeshBasicMaterial({
-        color: 0xdc2626,
+        color: skinPal.secondaryHex,
         wireframe: true,
       })
     );
@@ -1847,7 +1937,7 @@ export function createArticulatedFighter(
     deadeyeRing = new THREE.Mesh(
       new THREE.RingGeometry(4.88, 5.02, 48),
       new THREE.MeshBasicMaterial({
-        color: 0xf59e0b,
+        color: skinAuraHex,
         side: THREE.DoubleSide,
         polygonOffset: true,
         polygonOffsetFactor: -2,
@@ -1867,7 +1957,7 @@ export function createArticulatedFighter(
       const wisp = new THREE.Mesh(
         new THREE.OctahedronGeometry(0.14, 0),
         new THREE.MeshBasicMaterial({
-          color: w % 2 === 0 ? 0x1e1b4b : 0x9333ea,
+          color: w % 2 === 0 ? skinPal.smokeHex : skinPal.primaryHex,
         })
       );
       const a = (w / 4) * Math.PI * 2;
@@ -1884,7 +1974,7 @@ export function createArticulatedFighter(
       const g = new THREE.Mesh(
         new THREE.OctahedronGeometry(0.14, 0),
         new THREE.MeshBasicMaterial({
-          color: 0xfef08a,
+          color: skinPal.coreHex,
         })
       );
       g.visible = false;
@@ -1896,26 +1986,8 @@ export function createArticulatedFighter(
   // Awakening Signature 3D Silhouettes & Orbiters (Solid Opaque!)
   const awakenedParts: THREE.Object3D[] = [];
   const awakenedOrbiters: THREE.Object3D[] = [];
-  const awkHex =
-    id === 'marjohn'
-      ? 0x0d9488
-      : id === 'prime'
-      ? 0xdc2626
-      : id === 'damen'
-      ? 0xf59e0b
-      : id === 'khen'
-      ? 0x7c3aed
-      : 0xfef08a;
-  const awkSecHex =
-    id === 'marjohn'
-      ? 0x2dd4bf
-      : id === 'prime'
-      ? 0xfbbf24
-      : id === 'damen'
-      ? 0xeab308
-      : id === 'khen'
-      ? 0xddd6fe
-      : 0x06b6d4;
+  const awkHex = skinAuraHex;
+  const awkSecHex = skinPal.isDarkCore ? skinPal.trailHex : skinPal.secondaryHex;
 
   const awakenedHalo = new THREE.Mesh(
     new THREE.RingGeometry(0.95, 1.16, 48),
@@ -1960,7 +2032,7 @@ export function createArticulatedFighter(
     if (staffGroup) {
       const halberdTip = new THREE.Mesh(
         new THREE.ConeGeometry(0.1, 0.5, 8),
-        new THREE.MeshBasicMaterial({ color: 0x2dd4bf })
+        new THREE.MeshBasicMaterial({ color: awkSecHex })
       );
       halberdTip.position.set(0, 1.15, 0);
       halberdTip.visible = false;
@@ -1995,9 +2067,9 @@ export function createArticulatedFighter(
     halo.visible = isOutlawDamen;
     const gunGeo = createSculptedFirearmGeometry();
     const gunMat = new THREE.MeshStandardMaterial({
-      color: isOutlawDamen ? 0xfacc15 : 0xeab308,
-      emissive: isOutlawDamen ? 0xf59e0b : 0xb45309,
-      emissiveIntensity: isOutlawDamen ? 0.65 : 0.42,
+      color: isOutlawDamen ? 0xfacc15 : isObsidianDamen ? 0x27272a : 0xeab308,
+      emissive: isOutlawDamen ? 0xf59e0b : isObsidianDamen ? 0x94a3b8 : 0xb45309,
+      emissiveIntensity: isOutlawDamen ? 0.65 : isObsidianDamen ? 0.55 : 0.42,
       metalness: 0.88,
       roughness: 0.2,
     });
@@ -2044,7 +2116,7 @@ export function createArticulatedFighter(
     dragonCore.visible = false;
     const coreGem = new THREE.Mesh(
       new THREE.OctahedronGeometry(0.11, 0),
-      new THREE.MeshBasicMaterial({ color: 0xfef08a })
+      new THREE.MeshBasicMaterial({ color: skinPal.coreHex })
     );
     const coreRing = new THREE.Mesh(
       new THREE.TorusGeometry(0.24, 0.024, 6, 32),
@@ -2061,12 +2133,12 @@ export function createArticulatedFighter(
     dragonKiOrbit.visible = false;
     const kiRibbonA = new THREE.Mesh(
       new THREE.TorusGeometry(0.86, 0.028, 6, 36),
-      new THREE.MeshBasicMaterial({ color: 0xfef08a })
+      new THREE.MeshBasicMaterial({ color: skinPal.coreHex })
     );
     kiRibbonA.rotation.x = Math.PI * 0.38;
     const kiRibbonB = new THREE.Mesh(
       new THREE.TorusGeometry(0.96, 0.028, 6, 36),
-      new THREE.MeshBasicMaterial({ color: 0x06b6d4 })
+      new THREE.MeshBasicMaterial({ color: awkSecHex })
     );
     kiRibbonB.rotation.x = -Math.PI * 0.38;
     kiRibbonB.rotation.y = Math.PI * 0.25;
@@ -2215,6 +2287,8 @@ export function createArticulatedFighter(
     snareMarkRing,
     transformFlashTime: 0,
     fxAtlas,
+    teacupGroup,
+    broomGroup,
   };
 }
 
@@ -2339,13 +2413,13 @@ export function poseFighter(
   rig.auraRing.visible = vis;
   rig.auraRing.position.y = -sp.y + 0.09;
   rig.auraRing.material.opacity = rig.isLocalPlayer
-    ? Math.max(0.84, sp.auraOpacity)
-    : Math.max(0.32, sp.auraOpacity);
+    ? Math.max(0.86, sp.auraOpacity)
+    : Math.max(0.78, sp.auraOpacity);
   rig.auraRing.scale.setScalar(1.0 + Math.sin(time * 9.0) * 0.06);
   if (rig.heroInnerRing) {
     rig.heroInnerRing.visible = vis;
     rig.heroInnerRing.position.y = -sp.y + 0.102;
-    rig.heroInnerRing.material.opacity = vis ? 0.8 + Math.sin(time * 7.5) * 0.16 : 0;
+    rig.heroInnerRing.material.opacity = vis ? 0.84 + Math.sin(time * 7.5) * 0.10 : 0;
     rig.heroInnerRing.scale.setScalar(1.0 + Math.cos(time * 9.0) * 0.04);
   }
   if (rig.deadeyeRing) {
@@ -2385,16 +2459,8 @@ export function poseFighter(
     }
   } else if (rig.transformFlashTime > 0) {
     const tf = Math.min(1, rig.transformFlashTime / 0.8);
-    const tfHex =
-      rig.id === 'marjohn'
-        ? 0x22d3ee
-        : rig.id === 'prime'
-        ? 0xdc2626
-        : rig.id === 'damen'
-        ? 0xf59e0b
-        : rig.id === 'khen'
-        ? 0xa855f7
-        : 0xf59e0b;
+    const rigPal = resolveSkinVfxPalette(rig.id, rig.skinId);
+    const tfHex = rigPal.isDarkCore ? rigPal.coreHex : rigPal.primaryHex;
     for (const entry of rig.standardMaterials) {
       entry.mat.emissive.setHex(tfHex);
       entry.mat.emissiveIntensity = entry.baseIntensity + 0.62 * tf;
@@ -2402,16 +2468,8 @@ export function poseFighter(
     const pulseScale = 1.0 + Math.sin(time * 32) * 0.12 * tf;
     rig.squashGroup.scale.multiplyScalar(pulseScale);
   } else if (rig.awakenedParts.length > 0 && rig.awakenedParts[0].visible) {
-    const awHex =
-      rig.id === 'marjohn'
-        ? 0x22d3ee
-        : rig.id === 'prime'
-        ? 0xf43f5e
-        : rig.id === 'damen'
-        ? 0xfacc15
-        : rig.id === 'khen'
-        ? 0xa855f7
-        : 0xfef08a;
+    const rigPal = resolveSkinVfxPalette(rig.id, rig.skinId);
+    const awHex = rigPal.isDarkCore ? rigPal.coreHex : rigPal.trailHex;
     for (const entry of rig.standardMaterials) {
       entry.mat.emissive.setHex(awHex);
       entry.mat.emissiveIntensity = entry.baseIntensity + 0.16 + Math.sin(time * 6.5) * 0.05;
@@ -2615,6 +2673,99 @@ export function getStancePose(id: FighterId, time: number): FighterPose {
   };
 }
 
+export function getSelectionPose(id: FighterId, time: number): FighterPose {
+  const breathe = Math.sin(time * 3.1) * 0.028;
+  if (id === 'marjohn') {
+    // Wind Staff Master: upright confident torso, left guard braced across chest, right arm swept out channeling gale
+    return {
+      ...DEFAULT_POSE,
+      hipY: -0.06 + breathe + Math.sin(time * 2.2) * 0.03,
+      torsoPitch: 0.05,
+      torsoYaw: -0.28,
+      armLAngle: [-0.92, 0.62, -0.22],
+      elbowL: -1.25,
+      armRAngle: [0.32, -0.45, 0.68],
+      elbowR: -0.48,
+      legLAngle: [-0.24, 0.12, -0.11],
+      kneeL: 0.42,
+      legRAngle: [0.32, -0.08, 0.11],
+      kneeR: 0.36,
+      auraOpacity: 0.56,
+    };
+  }
+  if (id === 'prime') {
+    // Heavy Juggernaut Guard: grounded low power squat, high crimson visor guard + cocked magma hook
+    return {
+      ...DEFAULT_POSE,
+      hipY: -0.22 + breathe * 0.7,
+      torsoPitch: 0.22,
+      torsoYaw: 0.24,
+      armLAngle: [-1.42, 0.44, -0.35],
+      elbowL: -1.55,
+      armRAngle: [-0.38, -0.22, 0.48],
+      elbowR: -1.32,
+      legLAngle: [-0.46, 0.16, -0.18],
+      kneeL: 0.76,
+      legRAngle: [0.46, -0.14, 0.18],
+      kneeR: 0.62,
+      auraOpacity: 0.62,
+    };
+  }
+  if (id === 'damen') {
+    // Golden Outlaw Quick-Draw: cool swagger tilt, left hand tipping visor/brim, right revolver cocked at hip
+    return {
+      ...DEFAULT_POSE,
+      hipY: -0.05 + breathe,
+      torsoPitch: -0.04,
+      torsoYaw: 0.34,
+      armLAngle: [-1.58, 0.52, 0.12],
+      elbowL: -1.62,
+      armRAngle: [-0.28, -0.18, 0.44],
+      elbowR: -1.24,
+      legLAngle: [-0.18, 0.1, -0.1],
+      kneeL: 0.28,
+      legRAngle: [0.28, -0.12, 0.1],
+      kneeR: 0.24,
+      auraOpacity: 0.5,
+    };
+  }
+  if (id === 'khen') {
+    // Void Blink Assassin: deep predatory lean, twin daggers swept backward in sleek X-blade shadow stance
+    return {
+      ...DEFAULT_POSE,
+      hipY: -0.2 + breathe * 1.1,
+      torsoPitch: 0.36,
+      torsoYaw: -0.18,
+      armLAngle: [0.68, 0.18, -0.52],
+      elbowL: -0.62,
+      armRAngle: [0.74, -0.18, 0.56],
+      elbowR: -0.68,
+      legLAngle: [-0.44, 0.12, -0.14],
+      kneeL: 0.74,
+      legRAngle: [0.48, -0.1, 0.14],
+      kneeR: 0.58,
+      auraOpacity: 0.58,
+    };
+  }
+  // JM: Levitating Sky Sovereign — poised aerial hover, solar palm raised skyward, crisp martial balance
+  return {
+    ...DEFAULT_POSE,
+    y: 0.14 + Math.sin(time * 2.5) * 0.06,
+    hipY: -0.04 + breathe,
+    torsoPitch: 0.06,
+    torsoYaw: -0.22,
+    armLAngle: [-0.45, 0.28, -0.46],
+    elbowL: -0.78,
+    armRAngle: [-1.62, -0.24, 0.42],
+    elbowR: -0.74,
+    legLAngle: [-0.38, 0.08, -0.09],
+    kneeL: 0.72,
+    legRAngle: [0.22, -0.06, 0.09],
+    kneeR: 0.28,
+    auraOpacity: 0.64,
+  };
+}
+
 function updateOverheadBar(rig: FighterRig, actor: ArenaActorState): void {
   if (actor.isKO) {
     rig.overheadSprite.visible = false;
@@ -2780,6 +2931,8 @@ export function computeActorPose(
   rig.silencedRing.visible = !actor.isKO && (actor.silencedTimer ?? 0) > 0.05;
   rig.snareMarkRing.visible = !actor.isKO && (actor.snareMarkedTimer ?? 0) > 0.05;
   rig.transformFlashTime = !actor.isKO ? (actor.awakeningTransformTimer ?? 0) : 0;
+  rig.teacupGroup.visible = false;
+  rig.broomGroup.visible = false;
 
   const base = getStancePose(actor.fighterId, time);
   if (rig.skinId === 'special' && actor.fighterId === 'prime') {
@@ -2814,6 +2967,8 @@ export function computeActorPose(
     rig.awakenedParts.forEach((p) => (p.visible = false));
     rig.silencedRing.visible = false;
     rig.snareMarkRing.visible = false;
+    rig.teacupGroup.visible = false;
+    rig.broomGroup.visible = false;
 
     if (style === 'launch') {
       // Prime Launch KO: punted skyward spinning & vanishing after apex
@@ -2949,16 +3104,15 @@ export function computeActorPose(
   }
 
   // Character-Specific Passive Visuals + Frenzy Intensification
+  const rigPal = resolveSkinVfxPalette(actor.fighterId, rig.skinId);
+  const rigMainHex = rigPal.isDarkCore ? rigPal.coreHex : rigPal.primaryHex;
+  const rigTrailHex = rigPal.isDarkCore ? rigPal.additiveHex : rigPal.trailHex;
   const inFrenzy = Boolean(actor.frenzyInside);
   if (inFrenzy) {
     base.auraOpacity = Math.max(base.auraOpacity, 0.72 + Math.sin(time * 16) * 0.22);
-    rig.auraRing.material.color.setHex(
-      actor.fighterId === 'marjohn' ? 0x5eead4 : actor.fighterId === 'prime' ? 0xfb923c : FIGHTER_BY_ID[actor.fighterId].hex
-    );
+    rig.auraRing.material.color.setHex(rigTrailHex);
   } else {
-    rig.auraRing.material.color.setHex(
-      actor.fighterId === 'marjohn' ? 0x2dd4bf : FIGHTER_BY_ID[actor.fighterId].hex
-    );
+    rig.auraRing.material.color.setHex(rigMainHex);
   }
 
   if (rig.tailwindRibbons && rig.tailwindExtraRibbons) {
@@ -2972,7 +3126,7 @@ export function computeActorPose(
       if (show) {
         rib.rotation.z = time * (5.5 + stacks * 1.6 + (inFrenzy ? 5 : 0)) + i * 1.1;
         const mat = rib.material as THREE.MeshBasicMaterial;
-        mat.color.setHex(inFrenzy ? 0x2dd4bf : 0x0d9488);
+        mat.color.setHex(inFrenzy ? rigMainHex : rigPal.secondaryHex);
       }
       if (ex.visible) {
         ex.rotation.z = -time * (9.0 + stacks * 1.8) + i * 0.8;
@@ -2987,11 +3141,11 @@ export function computeActorPose(
     const heat = domainHot ? 1.0 : Math.min(1, missing * 1.25 + (armoredSwing ? 0.35 : 0) + (inFrenzy ? 0.3 : 0));
     rig.magmaVeins.forEach((v, idx) => {
       const mat = v.material as THREE.MeshBasicMaterial;
-      mat.color.setHex(domainHot ? 0xfbbf24 : heat > 0.65 ? 0xea580c : idx >= 3 ? 0xdc2626 : 0xea580c);
+      mat.color.setHex(domainHot ? rigPal.coreHex : heat > 0.65 ? rigMainHex : idx >= 3 ? rigPal.secondaryHex : rigMainHex);
     });
     if (domainHot) {
       base.auraOpacity = Math.max(base.auraOpacity, 0.78);
-      rig.auraRing.material.color.setHex(0xdc2626);
+      rig.auraRing.material.color.setHex(rigPal.secondaryHex);
     }
     if (rig.frenzyFlameShell) {
       rig.frenzyFlameShell.visible = domainHot || inFrenzy || armoredSwing;
@@ -3005,7 +3159,7 @@ export function computeActorPose(
   if (rig.deadeyeRing) {
     rig.deadeyeRing.visible = true;
     const pulse = 0.5 + 0.5 * Math.sin(time * (inFrenzy ? 10 : 4.5));
-    rig.deadeyeRing.material.color.setHex(inFrenzy ? 0xeab308 : 0xf59e0b);
+    rig.deadeyeRing.material.color.setHex(inFrenzy ? rigTrailHex : rigMainHex);
     rig.deadeyeRing.scale.setScalar(inFrenzy ? 1.02 + pulse * 0.04 : 1.0);
   }
 
@@ -3037,21 +3191,15 @@ export function computeActorPose(
     });
     if (regenPulse > 0.25 || dashGlow) {
       base.auraOpacity = Math.max(base.auraOpacity, dashGlow ? 0.78 : regenPulse * 0.72);
-      rig.auraRing.material.color.setHex(dashGlow ? 0x06b6d4 : 0xfef08a);
+      rig.auraRing.material.color.setHex(dashGlow ? rigPal.secondaryHex : rigPal.coreHex);
     }
   }
 
   if (rig.goldenShield) {
     if (actor.shieldActive) {
       rig.goldenShield.visible = true;
-      const parryHex =
-        actor.fighterId === 'marjohn'
-          ? 0x2dd4bf
-          : actor.fighterId === 'khen'
-          ? 0x7c3aed
-          : 0xfef08a;
-      const guardHex =
-        actor.fighterId === 'marjohn' ? 0x0d9488 : FIGHTER_BY_ID[actor.fighterId].hex;
+      const parryHex = rigPal.coreHex;
+      const guardHex = rigMainHex;
       rig.goldenShield.material.color.setHex(actor.parryWindow ? parryHex : guardHex);
       rig.goldenShield.scale.setScalar(actor.parryWindow ? 1.14 : 0.98);
       rig.goldenShield.rotation.y = time * (actor.parryWindow ? 9.0 : actor.fighterId === 'marjohn' ? 5.5 : 2.6);
@@ -3061,9 +3209,8 @@ export function computeActorPose(
   }
 
   if (isAwakened) {
-    const awkHex = AWAKENING_CONFIG.AWAKENED_KITS[actor.fighterId].auraPrimaryHex;
     base.auraOpacity = Math.max(base.auraOpacity, 0.88 + Math.sin(time * 12) * 0.12);
-    rig.auraRing.material.color.setHex(awkHex);
+    rig.auraRing.material.color.setHex(rigMainHex);
     if (rig.wingL && rig.wingR) {
       rig.wingL.visible = true;
       rig.wingR.visible = true;
@@ -3511,23 +3658,285 @@ export function computeActorPose(
     }
   } else if (actor.actionState === 'stagger') {
     base.eyeState = 'shock';
-    if (actor.isStunned) {
-      base.hipY -= 0.24;
-      base.torsoPitch = 0.45;
-      base.torsoRoll = Math.sin(time * 10) * 0.16;
-      base.headPitch = 0.35;
-      base.kneeL = 0.7;
-      base.kneeR = 0.7;
-      base.armLAngle = [-0.2, 0, -0.65];
-      base.armRAngle = [-0.2, 0, 0.65];
-    } else {
-      base.leanX = -0.42 * swingEnv;
-      base.torsoPitch = -0.35 * swingEnv;
-      base.armLAngle = [-1.1 * swingEnv - 0.2, 0, -0.6];
-      base.armRAngle = [-1.1 * swingEnv - 0.2, 0, 0.6];
-      base.squash = 1.0 - 0.12 * swingEnv;
-    }
+    base.hipY -= 0.16;
+    base.leanX = -0.22;
+    base.torsoPitch = -0.34;
+    base.torsoRoll = Math.sin(time * 24) * 0.14;
+    base.headPitch = -0.26;
+    base.armLAngle = [-0.45, 0.15, -0.82];
+    base.armRAngle = [-0.45, -0.15, 0.82];
+    base.elbowL = -0.55;
+    base.elbowR = -0.55;
+    base.kneeL = 0.42;
+    base.kneeR = 0.42;
+    base.auraOpacity = 0.25;
+  } else if (
+    actor.activeEmote &&
+    !actor.isStunned &&
+    !actor.channelKind &&
+    (actor.actionState === 'idle' || actor.actionState === 'move' || actor.actionState === 'jump')
+  ) {
+    const emoteElapsedSec = Math.max(0, matchTime - (actor.activeEmoteStartMs ?? 0) / 1000);
+    rig.teacupGroup.visible = actor.activeEmote === 'sip_tea';
+    rig.broomGroup.visible = actor.activeEmote === 'sweep_trash';
+    return computeEmotePose(actor.activeEmote, emoteElapsedSec, base);
   }
 
   return base;
+}
+
+export function computeEmotePose(
+  emoteId: EmoteId,
+  elapsedSec: number,
+  basePose: FighterPose
+): FighterPose {
+  const t = Math.max(0, elapsedSec);
+  const p: FighterPose = {
+    ...basePose,
+    armLAngle: [...basePose.armLAngle],
+    armRAngle: [...basePose.armRAngle],
+    legLAngle: [...basePose.legLAngle],
+    legRAngle: [...basePose.legRAngle],
+  };
+
+  switch (emoteId) {
+    case 'take_the_l': {
+      const cyc = (t / 0.72) * Math.PI * 2;
+      const hop = Math.abs(Math.sin(cyc));
+      const kickSide = Math.sin(cyc);
+      p.y = basePose.y + hop * 0.24;
+      p.torsoRoll = kickSide * 0.14;
+      p.headYaw = -kickSide * 0.12;
+      p.armRAngle = [-2.35, -0.35, -0.28];
+      p.elbowR = -1.45;
+      p.armLAngle = [-0.45 + Math.cos(cyc) * 0.4, 0.2, -0.45];
+      p.elbowL = -0.85;
+      if (kickSide >= 0) {
+        p.legLAngle = [-0.72 * kickSide, 0, -0.42 * kickSide];
+        p.kneeL = 0.12;
+        p.legRAngle = [0.24, 0, 0.08];
+        p.kneeR = 0.55 * (1 - kickSide * 0.4);
+      } else {
+        const kr = -kickSide;
+        p.legRAngle = [-0.72 * kr, 0, 0.42 * kr];
+        p.kneeR = 0.12;
+        p.legLAngle = [0.24, 0, -0.08];
+        p.kneeL = 0.55 * (1 - kr * 0.4);
+      }
+      p.eyeState = 'laugh';
+      break;
+    }
+    case 'point_laugh': {
+      const bounce = Math.sin(t * 16.5);
+      p.hipY = -0.08 + Math.abs(bounce) * 0.05;
+      p.torsoPitch = 0.34 + bounce * 0.05;
+      p.headPitch = -0.14 + bounce * 0.14;
+      p.torsoYaw = -0.18;
+      p.armRAngle = [-1.42 + bounce * 0.08, 0.04, 0.08];
+      p.elbowR = -0.06;
+      p.armLAngle = [-0.88, 0.5, -0.2];
+      p.elbowL = -1.05 + bounce * 0.35;
+      p.legLAngle = [-0.18, 0, -0.1];
+      p.kneeL = 0.36;
+      p.legRAngle = [0.16, 0, 0.1];
+      p.kneeR = 0.28;
+      p.eyeState = 'laugh';
+      break;
+    }
+    case 'bring_it_on': {
+      const beckon = Math.abs(Math.sin(t * 6.8));
+      p.hipY = -0.16;
+      p.torsoPitch = 0.16;
+      p.torsoYaw = 0.38;
+      p.headYaw = -0.34;
+      p.armLAngle = [0.35, 0.2, -0.42];
+      p.elbowL = -0.95;
+      p.armRAngle = [-1.32, -0.15, 0.18];
+      p.elbowR = -0.35 - beckon * 1.1;
+      p.legLAngle = [-0.36, 0, -0.22];
+      p.kneeL = 0.72;
+      p.legRAngle = [0.36, 0, 0.22];
+      p.kneeR = 0.62;
+      p.auraOpacity = 0.78 + beckon * 0.22;
+      p.eyeState = 'fierce';
+      break;
+    }
+    case 'slow_clap': {
+      const clapCycle = (t % 1.1) / 1.1;
+      const clapWave = Math.pow(Math.max(0, Math.sin(clapCycle * Math.PI * 2)), 2);
+      p.hipY = 0;
+      p.torsoPitch = 0.02;
+      p.headPitch = 0.05;
+      p.armLAngle = [-1.05, 0.42 + clapWave * 0.36, -0.18];
+      p.elbowL = -1.25;
+      p.armRAngle = [-1.05, -0.42 - clapWave * 0.36, 0.18];
+      p.elbowR = -1.25;
+      p.legLAngle = [0.04, 0, -0.06];
+      p.kneeL = 0.06;
+      p.legRAngle = [-0.04, 0, 0.06];
+      p.kneeR = 0.06;
+      p.eyeState = 'deadpan';
+      break;
+    }
+    case 'crybaby': {
+      const sob = Math.sin(t * 14);
+      const sway = Math.sin(t * 6);
+      p.hipY = -0.12 + Math.abs(sob) * 0.04;
+      p.torsoPitch = 0.22;
+      p.torsoRoll = sway * 0.1;
+      p.headYaw = -sway * 0.18;
+      p.headPitch = 0.18;
+      p.armLAngle = [-2.08 + sob * 0.08, 0.35, -0.15];
+      p.elbowL = -1.68;
+      p.armRAngle = [-2.08 - sob * 0.08, -0.35, 0.15];
+      p.elbowR = -1.68;
+      p.legLAngle = [-0.12, 0, -0.1];
+      p.kneeL = 0.34;
+      p.legRAngle = [0.12, 0, 0.1];
+      p.kneeR = 0.34;
+      p.eyeState = 'cry';
+      break;
+    }
+    case 'yawn_stretch': {
+      const cyc = Math.sin((t / 1.6) * Math.PI * 2) * 0.5 + 0.5;
+      p.torsoPitch = -0.22 * cyc;
+      p.headPitch = -0.34 * cyc;
+      p.squash = 1.0 + 0.06 * cyc;
+      p.armLAngle = [-2.78 - 0.15 * cyc, 0, -0.48];
+      p.elbowL = -0.25;
+      p.armRAngle = [-2.78 - 0.15 * cyc, 0, 0.48];
+      p.elbowR = -0.25;
+      p.legLAngle = [0.06, 0, -0.08];
+      p.kneeL = 0.08;
+      p.legRAngle = [-0.06, 0, 0.08];
+      p.kneeR = 0.08;
+      p.eyeState = 'yawn';
+      break;
+    }
+    case 'sweep_trash': {
+      const sweep = Math.sin(t * 7.2);
+      p.hipY = -0.08;
+      p.torsoPitch = 0.26;
+      p.torsoYaw = sweep * 0.42;
+      p.headPitch = 0.18;
+      p.armLAngle = [0.22, 0.2, -0.35];
+      p.elbowL = -0.8;
+      p.armRAngle = [-0.95, sweep * 0.65, 0.22];
+      p.elbowR = -0.75;
+      p.legLAngle = [-0.22, 0, -0.12];
+      p.kneeL = 0.36;
+      p.legRAngle = [0.2, 0, 0.12];
+      p.kneeR = 0.32;
+      p.eyeState = 'deadpan';
+      break;
+    }
+    case 'throat_slash': {
+      const u = (t % 1.4) / 1.4;
+      const slash = u < 0.45 ? u / 0.45 : u < 0.72 ? 1.0 : Math.max(0, 1 - (u - 0.72) / 0.28);
+      p.torsoPitch = -0.05;
+      p.headPitch = -0.12;
+      p.torsoYaw = -0.18 + slash * 0.28;
+      p.armLAngle = [0.18, 0.15, -0.3];
+      p.elbowL = -0.65;
+      p.armRAngle = [-1.62, 0.68 - slash * 1.38, 0.22];
+      p.elbowR = -1.42;
+      p.eyeState = 'smirk';
+      break;
+    }
+    case 'sip_tea': {
+      const sipWave = Math.max(0, Math.sin(t * 2.2));
+      p.y = basePose.y + 0.36 + Math.sin(t * 2.5) * 0.05;
+      p.hipY = -0.34;
+      p.torsoPitch = 0.05;
+      p.headPitch = sipWave > 0.65 ? -0.1 : 0.04;
+      p.armLAngle = [-0.45, 0.25, -0.38];
+      p.elbowL = -0.75;
+      p.armRAngle = [-1.18 - sipWave * 0.58, -0.25 - sipWave * 0.22, 0.24];
+      p.elbowR = -1.15 - sipWave * 0.42;
+      p.legLAngle = [-0.95, 0.68, -0.58];
+      p.kneeL = 1.85;
+      p.legRAngle = [-0.95, -0.68, 0.58];
+      p.kneeR = 1.85;
+      p.eyeState = 'smirk';
+      break;
+    }
+    case 'cossack_kick': {
+      const beat = t * 11.2;
+      const kick = Math.sin(beat);
+      p.y = basePose.y + Math.abs(Math.cos(beat)) * 0.12;
+      p.hipY = -0.28;
+      p.torsoPitch = 0.12;
+      p.torsoRoll = -kick * 0.09;
+      p.armLAngle = [-1.15, 0.72, -0.15];
+      p.elbowL = -1.35;
+      p.armRAngle = [-1.15, -0.72, 0.15];
+      p.elbowR = -1.35;
+      if (kick >= 0) {
+        p.legLAngle = [-1.25 * kick, 0, -0.15];
+        p.kneeL = 0.08;
+        p.legRAngle = [-0.25, 0, 0.18];
+        p.kneeR = 1.45;
+      } else {
+        const kr = -kick;
+        p.legRAngle = [-1.25 * kr, 0, 0.15];
+        p.kneeR = 0.08;
+        p.legLAngle = [-0.25, 0, -0.18];
+        p.kneeL = 1.45;
+      }
+      p.eyeState = 'laugh';
+      break;
+    }
+    case 'double_bicep': {
+      const cyc = (t % 1.6) / 1.6;
+      if (cyc < 0.34) {
+        const flipU = cyc / 0.34;
+        p.y = basePose.y + Math.sin(flipU * Math.PI) * 1.15;
+        p.leanX = -flipU * Math.PI * 2;
+        p.armLAngle = [-1.9, 0.2, -0.45];
+        p.elbowL = -0.8;
+        p.armRAngle = [-1.9, -0.2, 0.45];
+        p.elbowR = -0.8;
+        p.legLAngle = [-0.75, 0, -0.1];
+        p.kneeL = 1.25;
+        p.legRAngle = [-0.75, 0, 0.1];
+        p.kneeR = 1.25;
+        p.eyeState = 'shock';
+      } else {
+        const flexU = Math.min(1, (cyc - 0.34) / 0.18);
+        p.hipY = -0.14;
+        p.torsoPitch = -0.12 * flexU;
+        p.headPitch = -0.1;
+        p.squash = 1.05;
+        p.armLAngle = [-1.52, 0.08, -1.32];
+        p.elbowL = -1.68;
+        p.armRAngle = [-1.52, -0.08, 1.32];
+        p.elbowR = -1.68;
+        p.legLAngle = [-0.24, 0, -0.24];
+        p.kneeL = 0.44;
+        p.legRAngle = [-0.24, 0, 0.24];
+        p.kneeR = 0.44;
+        p.auraOpacity = 0.96;
+        p.eyeState = 'fierce';
+      }
+      break;
+    }
+    case 'boss_hover': {
+      p.y = basePose.y + 0.56 + Math.sin(t * 2.6) * 0.1;
+      p.torsoPitch = -0.08;
+      p.headPitch = -0.2;
+      p.armLAngle = [-1.15, 0.76, -0.15];
+      p.elbowL = -1.42;
+      p.armRAngle = [-1.15, -0.76, 0.15];
+      p.elbowR = -1.42;
+      p.legLAngle = [0.16, 0, -0.08];
+      p.kneeL = 0.18;
+      p.legRAngle = [0.24, 0, 0.08];
+      p.kneeR = 0.34;
+      p.auraOpacity = 0.96;
+      p.eyeState = 'glow';
+      break;
+    }
+  }
+
+  return p;
 }

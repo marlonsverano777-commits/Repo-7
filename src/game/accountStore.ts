@@ -1,4 +1,12 @@
 import type { FighterId, SkinId } from '../shared/gameData.ts';
+import {
+  DEFAULT_EQUIPPED_EMOTES,
+  type EmoteId,
+  STARTER_EMOTE_IDS,
+  purchaseEmote,
+  sanitizeEquippedEmotes,
+  sanitizeUnlockedEmotes,
+} from '../shared/emotes.ts';
 import { type CustomHudLayout, sanitizeHudLayout } from '../shared/hudLayout.ts';
 
 export interface UserAccount {
@@ -9,6 +17,8 @@ export interface UserAccount {
   matchesPlayed: number;
   unlockedSkins?: string[];
   equippedSkins?: Partial<Record<FighterId, SkinId>>;
+  unlockedEmotes?: EmoteId[];
+  equippedEmotes?: EmoteId[];
   hudLayout?: CustomHudLayout;
   createdAt: number;
   lastLoginAt: number;
@@ -81,6 +91,13 @@ export function loadAccountStore(storage: StorageLike | null = getDefaultStorage
         const cleanUnlocked = Array.isArray(acc.unlockedSkins)
           ? acc.unlockedSkins.filter((s): s is string => typeof s === 'string' && s.includes(':')).slice(0, 30)
           : [];
+        const cleanUnlockedEmotes = sanitizeUnlockedEmotes(
+          Array.isArray(acc.unlockedEmotes) ? acc.unlockedEmotes : null
+        );
+        const cleanEquippedEmotes = sanitizeEquippedEmotes(
+          Array.isArray(acc.equippedEmotes) ? acc.equippedEmotes : null,
+          cleanUnlockedEmotes
+        );
         accounts[k.toLowerCase()] = {
           username: cleanName,
           coins: Number.isFinite(acc.coins) ? Math.max(0, Math.round(acc.coins)) : STARTING_COINS,
@@ -89,6 +106,8 @@ export function loadAccountStore(storage: StorageLike | null = getDefaultStorage
           matchesPlayed: Number.isFinite(acc.matchesPlayed) ? Math.max(0, Math.round(acc.matchesPlayed)) : 0,
           unlockedSkins: cleanUnlocked,
           equippedSkins: sanitizeEquippedSkinsMap(acc.equippedSkins),
+          unlockedEmotes: cleanUnlockedEmotes,
+          equippedEmotes: cleanEquippedEmotes,
           hudLayout: acc.hudLayout ? sanitizeHudLayout(acc.hudLayout) : undefined,
           createdAt: Number.isFinite(acc.createdAt) ? acc.createdAt : Date.now(),
           lastLoginAt: Number.isFinite(acc.lastLoginAt) ? acc.lastLoginAt : Date.now(),
@@ -141,6 +160,8 @@ export function loginOrCreateAccount(
         username: cleanName,
         unlockedSkins: Array.isArray(existing.unlockedSkins) ? existing.unlockedSkins : [],
         equippedSkins: sanitizeEquippedSkinsMap(existing.equippedSkins),
+        unlockedEmotes: sanitizeUnlockedEmotes(existing.unlockedEmotes),
+        equippedEmotes: sanitizeEquippedEmotes(existing.equippedEmotes, existing.unlockedEmotes ?? STARTER_EMOTE_IDS),
         lastLoginAt: now,
       }
     : {
@@ -151,6 +172,8 @@ export function loginOrCreateAccount(
         matchesPlayed: 0,
         unlockedSkins: [],
         equippedSkins: {},
+        unlockedEmotes: [...STARTER_EMOTE_IDS],
+        equippedEmotes: [...DEFAULT_EQUIPPED_EMOTES],
         createdAt: now,
         lastLoginAt: now,
       };
@@ -313,6 +336,8 @@ export interface GuestSession {
   matchesPlayed: number;
   unlockedSkins: string[];
   equippedSkins?: Partial<Record<FighterId, SkinId>>;
+  unlockedEmotes?: EmoteId[];
+  equippedEmotes?: EmoteId[];
   hudLayout?: CustomHudLayout;
   createdAt: number;
 }
@@ -334,6 +359,13 @@ export function loadGuestSession(
     const raw = storage.getItem(GUEST_SESSION_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<GuestSession>;
+    const cleanUnlockedEmotes = sanitizeUnlockedEmotes(
+      Array.isArray(parsed.unlockedEmotes) ? parsed.unlockedEmotes : null
+    );
+    const cleanEquippedEmotes = sanitizeEquippedEmotes(
+      Array.isArray(parsed.equippedEmotes) ? parsed.equippedEmotes : null,
+      cleanUnlockedEmotes
+    );
     return {
       displayName: typeof parsed.displayName === 'string' && parsed.displayName.trim() ? parsed.displayName.slice(0, 14) : 'Guest',
       coins: Number.isFinite(parsed.coins) ? Math.max(0, Math.round(Number(parsed.coins))) : 0,
@@ -344,6 +376,8 @@ export function loadGuestSession(
         ? parsed.unlockedSkins.filter((s): s is string => typeof s === 'string' && s.includes(':')).slice(0, 30)
         : [],
       equippedSkins: sanitizeEquippedSkinsMap(parsed.equippedSkins),
+      unlockedEmotes: cleanUnlockedEmotes,
+      equippedEmotes: cleanEquippedEmotes,
       hudLayout: parsed.hudLayout ? sanitizeHudLayout(parsed.hudLayout) : undefined,
       createdAt: Number.isFinite(parsed.createdAt) ? Number(parsed.createdAt) : Date.now(),
     };
@@ -385,6 +419,8 @@ export function createGuestSession(
     matchesPlayed: 0,
     unlockedSkins: [],
     equippedSkins: {},
+    unlockedEmotes: [...STARTER_EMOTE_IDS],
+    equippedEmotes: [...DEFAULT_EQUIPPED_EMOTES],
     createdAt: Date.now(),
   };
   saveGuestSession(guest, storage);
@@ -530,5 +566,95 @@ export function setGuestHudLayout(
   saveGuestSession(next, storage);
   return next;
 }
+
+export function unlockAccountEmote(
+  store: AccountStoreState,
+  username: string | null | undefined,
+  emoteId: EmoteId,
+  storage: StorageLike | null = getDefaultStorage()
+): { store: AccountStoreState; account: UserAccount | null; ok: boolean } {
+  if (!username) return { store, account: null, ok: false };
+  const key = normalizeAccountKey(username);
+  const existing = store.accounts[key];
+  if (!existing) return { store, account: null, ok: false };
+  const res = purchaseEmote(existing.coins, existing.unlockedEmotes ?? STARTER_EMOTE_IDS, emoteId);
+  if (!res.ok) return { store, account: existing, ok: false };
+  const updated: UserAccount = {
+    ...existing,
+    coins: res.coins,
+    unlockedEmotes: res.unlockedEmotes,
+    lastLoginAt: Date.now(),
+  };
+  const nextStore: AccountStoreState = {
+    ...store,
+    accounts: {
+      ...store.accounts,
+      [key]: updated,
+    },
+  };
+  saveAccountStore(nextStore, storage);
+  return { store: nextStore, account: updated, ok: true };
+}
+
+export function setAccountEquippedEmotes(
+  store: AccountStoreState,
+  username: string | null | undefined,
+  equippedEmotes: readonly EmoteId[],
+  storage: StorageLike | null = getDefaultStorage()
+): { store: AccountStoreState; account: UserAccount | null } {
+  if (!username) return { store, account: null };
+  const key = normalizeAccountKey(username);
+  const existing = store.accounts[key];
+  if (!existing) return { store, account: null };
+  const cleanUnlocked = sanitizeUnlockedEmotes(existing.unlockedEmotes);
+  const cleanEquipped = sanitizeEquippedEmotes(equippedEmotes, cleanUnlocked);
+  const updated: UserAccount = {
+    ...existing,
+    unlockedEmotes: cleanUnlocked,
+    equippedEmotes: cleanEquipped,
+    lastLoginAt: Date.now(),
+  };
+  const nextStore: AccountStoreState = {
+    ...store,
+    accounts: {
+      ...store.accounts,
+      [key]: updated,
+    },
+  };
+  saveAccountStore(nextStore, storage);
+  return { store: nextStore, account: updated };
+}
+
+export function unlockGuestEmote(
+  guest: GuestSession,
+  emoteId: EmoteId,
+  storage: StorageLike | null = getDefaultSessionStorage()
+): { guest: GuestSession; ok: boolean } {
+  const res = purchaseEmote(guest.coins, guest.unlockedEmotes ?? STARTER_EMOTE_IDS, emoteId);
+  if (!res.ok) return { guest, ok: false };
+  const next: GuestSession = {
+    ...guest,
+    coins: res.coins,
+    unlockedEmotes: res.unlockedEmotes,
+  };
+  saveGuestSession(next, storage);
+  return { guest: next, ok: true };
+}
+
+export function setGuestEquippedEmotes(
+  guest: GuestSession,
+  equippedEmotes: readonly EmoteId[],
+  storage: StorageLike | null = getDefaultSessionStorage()
+): GuestSession {
+  const cleanUnlocked = sanitizeUnlockedEmotes(guest.unlockedEmotes);
+  const next: GuestSession = {
+    ...guest,
+    unlockedEmotes: cleanUnlocked,
+    equippedEmotes: sanitizeEquippedEmotes(equippedEmotes, cleanUnlocked),
+  };
+  saveGuestSession(next, storage);
+  return next;
+}
+
 
 

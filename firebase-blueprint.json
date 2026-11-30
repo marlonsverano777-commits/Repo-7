@@ -21,9 +21,19 @@
         },
         "displayName": {
           "type": "string",
-          "description": "Player Google display name or fighter tag.",
+          "description": "Permanent fighter name once locked (2-20 chars), or initial Google profile name before locking.",
           "minLength": 1,
           "maxLength": 64
+        },
+        "nameLocked": {
+          "type": "boolean",
+          "description": "True once the player has permanently locked in their unique fighter name."
+        },
+        "usernameKey": {
+          "type": "string",
+          "description": "Canonical lowercase lookup key for the locked fighter name (max 20 chars).",
+          "maxLength": 20,
+          "pattern": "^[a-z0-9_]*$"
         },
         "photoURL": {
           "type": "string",
@@ -77,9 +87,17 @@
           "type": "object",
           "description": "Equipped skinId per fighterId."
         },
+        "unlockedEmotes": {
+          "type": "array",
+          "description": "Unlocked taunt emote IDs including 4 free starters and Coin-purchased emotes."
+        },
+        "equippedEmotes": {
+          "type": "array",
+          "description": "6 equipped EmoteId slots assigned to the Quick Emote Radial Wheel."
+        },
         "hudLayout": {
           "type": "object",
-          "description": "Customized combat HUD control coordinates, scales, and opacities."
+          "description": "Customized combat HUD control coordinates, scales, and opacities (up to 16 controls including minimap and emote)."
         },
         "matchHistory": {
           "type": "array",
@@ -119,6 +137,272 @@
         "lastLogin"
       ]
     },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Zero-PII public leaderboard and social presence projection keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "wins": {
+          "type": "integer"
+        },
+        "totalKOs": {
+          "type": "integer"
+        },
+        "matchesPlayed": {
+          "type": "integer"
+        },
+        "favoriteFighter": {
+          "type": "string",
+          "enum": ["marjohn", "prime", "damen", "khen", "jm"]
+        },
+        "onlineStatus": {
+          "type": "string",
+          "enum": ["online", "in-match", "offline"]
+        },
+        "currentRoomCode": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "photoURL",
+        "wins",
+        "totalKOs",
+        "matchesPlayed",
+        "favoriteFighter",
+        "onlineStatus",
+        "currentRoomCode",
+        "updatedAt"
+      ]
+    },
+    "FriendRecord": {
+      "title": "FriendRecord",
+      "description": "Accepted friend entry stored under a player's friends subcollection.",
+      "type": "object",
+      "properties": {
+        "friendUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "favoriteFighter": {
+          "type": "string",
+          "enum": ["marjohn", "prime", "damen", "khen", "jm"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["friendUid", "displayName", "photoURL", "favoriteFighter", "createdAt"]
+    },
+    "FriendRequest": {
+      "title": "FriendRequest",
+      "description": "Directed friend request between two players keyed deterministically as fromUid_toUid.",
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 260,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fromUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fromName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "fromPhotoURL": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "toUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "toName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "accepted", "declined"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "requestId",
+        "fromUid",
+        "fromName",
+        "fromPhotoURL",
+        "toUid",
+        "toName",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomInvite": {
+      "title": "RoomInvite",
+      "description": "Live room invite or ask-to-join request between friends.",
+      "type": "object",
+      "properties": {
+        "inviteId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["invite", "join_request"]
+        },
+        "fromUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fromName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "fromPhotoURL": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "toUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "toName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "roomCode": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "gameMode": {
+          "type": "string",
+          "enum": ["classic", "raid_boss", "koth", "squad_clash", "sudden_death", "gun_supply_havoc"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "accepted", "declined", "expired"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "inviteId",
+        "kind",
+        "fromUid",
+        "fromName",
+        "fromPhotoURL",
+        "toUid",
+        "toName",
+        "roomCode",
+        "gameMode",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UsernameClaim": {
+      "title": "UsernameClaim",
+      "description": "Unique permanent fighter name registry entry keyed by canonical lowercase usernameKey for exact friend lookup.",
+      "type": "object",
+      "properties": {
+        "usernameKey": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 20,
+          "pattern": "^[a-z0-9_]+$"
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 20
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "favoriteFighter": {
+          "type": "string",
+          "enum": ["marjohn", "prime", "damen", "khen", "jm"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["usernameKey", "uid", "displayName", "photoURL", "favoriteFighter", "createdAt"]
+    },
     "AdminRoleRecord": {
       "title": "AdminRoleRecord",
       "description": "Optional explicit admin membership marker keyed by Firebase UID.",
@@ -140,7 +424,27 @@
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Player profiles containing Google identity, online status, coin wallet, stats, and bounded match history."
+      "description": "Private player profiles containing Google identity, locked permanent name, online status, coin wallet, stats, and bounded match history."
+    },
+    "/users/{userId}/friends/{friendUid}": {
+      "schema": { "$ref": "#/entities/FriendRecord" },
+      "description": "Accepted friends subcollection for a player."
+    },
+    "/usernames/{usernameKey}": {
+      "schema": { "$ref": "#/entities/UsernameClaim" },
+      "description": "Unique permanent fighter name lookup directory keyed by canonical lowercase usernameKey."
+    },
+    "/leaderboard/{userId}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Zero-PII public leaderboard projection with wins, KOs, matches played, favorite fighter, online status, and active room code."
+    },
+    "/friendRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/FriendRequest" },
+      "description": "Pending and resolved friend requests between signed-in players."
+    },
+    "/roomInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/RoomInvite" },
+      "description": "Live room invites and ask-to-join requests between friends."
     },
     "/admins/{adminId}": {
       "schema": { "$ref": "#/entities/AdminRoleRecord" },

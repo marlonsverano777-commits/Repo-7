@@ -14,6 +14,8 @@ import {
   DomainCastState,
   DomainExpansionState,
   FighterId,
+  GunPickupDropState,
+  GunWeaponId,
   JudgementSpearState,
   KothZoneState,
   MAP_BY_ID,
@@ -21,6 +23,7 @@ import {
   MapObstacle,
   ProjectileState,
   SkinId,
+  SupplyChestState,
   TACTICAL_ITEMS,
   TACTICAL_ITEMS_BY_KIND,
   TacticalItemKind,
@@ -30,6 +33,9 @@ import {
   getMapTerrainHeight,
 } from '../shared/gameData.ts';
 import { AWAKENING_CONFIG } from '../shared/awakeningConfig.ts';
+import { EMOTE_BY_ID, EMOTES, EmoteId } from '../shared/emotes.ts';
+import { resolveEventSkinPalette, resolveSkinVfxPalette } from '../shared/skinVfxPalettes.ts';
+import { GUN_WEAPONS } from './gunHavocLogic.ts';
 import { computeTerrainConformingAimPath, getSurfaceHeightAt } from './mapLogic.ts';
 import {
   VFXTextureAtlas,
@@ -250,6 +256,27 @@ interface ItemDropPoolSlot {
   badgeSprite: THREE.Sprite;
 }
 
+interface SupplyChestPoolSlot {
+  id: string | null;
+  group: THREE.Group;
+  base: THREE.Mesh<THREE.BoxGeometry, THREE.MeshStandardMaterial>;
+  lidPivot: THREE.Group;
+  lid: THREE.Mesh<THREE.BoxGeometry, THREE.MeshStandardMaterial>;
+  ring: THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>;
+  beacon: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
+  badgeSprite: THREE.Sprite;
+}
+
+interface GunDropPoolSlot {
+  id: string | null;
+  group: THREE.Group;
+  body: THREE.Mesh<THREE.BoxGeometry, THREE.MeshStandardMaterial>;
+  barrel: THREE.Mesh<THREE.BoxGeometry, THREE.MeshStandardMaterial>;
+  ring: THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>;
+  beacon: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
+  badgeSprite: THREE.Sprite;
+}
+
 interface FallingMeteorItem {
   group: THREE.Group;
   fist: THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
@@ -260,6 +287,10 @@ interface FallingMeteorItem {
   age: number;
   duration: number;
   exploded: boolean;
+  primaryHex: number;
+  secondaryHex: number;
+  coreHex: number;
+  smokeHex: number;
 }
 
 interface AwakeningOrbPoolSlot {
@@ -647,6 +678,18 @@ export class VFXManager {
   private npcBossTex: THREE.CanvasTexture | null = null;
   private orbBadgeTexs: Partial<Record<'health' | 'mana' | 'strength', THREE.CanvasTexture>> = {};
   private itemBadgeTexs: Partial<Record<TacticalItemKind, THREE.CanvasTexture>> = {};
+  private chestBadgeTexs: Partial<Record<1 | 2 | 3, THREE.CanvasTexture>> = {};
+  private gunBadgeTexs: Partial<Record<GunWeaponId, THREE.CanvasTexture>> = {};
+  private supplyChestPool: SupplyChestPoolSlot[] = [];
+  private gunDropPool: GunDropPoolSlot[] = [];
+  private emoteCalloutTextures: Partial<Record<EmoteId, THREE.CanvasTexture>> = {};
+  private emoteCalloutPool: Array<{
+    sprite: THREE.Sprite;
+    life: number;
+    maxLife: number;
+    startY: number;
+  }> = [];
+  private emoteCalloutCursor = 0;
 
   // 2-Minute Shrinking Storm Barrier visual
   private stormGroup: THREE.Group;
@@ -887,6 +930,48 @@ export class VFXManager {
         '#10b981',
         '#ecfdf5'
       );
+      this.itemBadgeTexs['frag_bomb'] = makeBadgeTex('FRAG BOMB [E]', 'rgba(127, 29, 29, 0.95)', '#ef4444', '#fee2e2');
+      this.itemBadgeTexs['smoke_bomb'] = makeBadgeTex('SMOKE [E]', 'rgba(30, 41, 59, 0.95)', '#94a3b8', '#f1f5f9');
+      this.itemBadgeTexs['flashbang'] = makeBadgeTex('FLASH [E]', 'rgba(113, 63, 18, 0.95)', '#fde047', '#fef9c3');
+
+      this.chestBadgeTexs[1] = makeBadgeTex('SUPPLY CHEST T1', 'rgba(15, 23, 42, 0.94)', '#38bdf8', '#e0f2fe');
+      this.chestBadgeTexs[2] = makeBadgeTex('SUPPLY CHEST T2', 'rgba(67, 20, 7, 0.94)', '#f97316', '#ffedd5');
+      this.chestBadgeTexs[3] = makeBadgeTex('HEAVY CHEST T3', 'rgba(113, 63, 18, 0.96)', '#facc15', '#fef9c3');
+
+      for (const gunId of ['pistol', 'shotgun', 'assault_rifle', 'sniper', 'minigun'] as const) {
+        const gSpec = GUN_WEAPONS[gunId];
+        this.gunBadgeTexs[gunId] = makeBadgeTex(
+          `${gSpec.shortLabel} (${gSpec.maxAmmo})`,
+          'rgba(15, 23, 42, 0.94)',
+          gSpec.color,
+          '#ffffff'
+        );
+      }
+
+      for (const spec of EMOTES) {
+        this.emoteCalloutTextures[spec.id] = makeBadgeTex(
+          spec.calloutText,
+          'rgba(9, 13, 22, 0.94)',
+          spec.accentHex,
+          '#ffffff'
+        );
+      }
+    }
+
+    for (let i = 0; i < 8; i++) {
+      const sprite = new THREE.Sprite(
+        new THREE.SpriteMaterial({
+          map: this.emoteCalloutTextures['take_the_l'] ?? null,
+          transparent: true,
+          opacity: 1.0,
+          depthTest: false,
+          depthWrite: false,
+        })
+      );
+      sprite.visible = false;
+      sprite.renderOrder = 22;
+      scene.add(sprite);
+      this.emoteCalloutPool.push({ sprite, life: 0, maxLife: 1.35, startY: 2.85 });
     }
 
     // Cutscene 3D Clash group (shown during 0:15 - 0:18 tug-of-war clash)
@@ -1110,11 +1195,11 @@ export class VFXManager {
           new THREE.MeshBasicMaterial({
             color: s % 2 === 0 ? 0xfef08a : 0x06b6d4,
             map: this.atlas.scrollingEnergyTex ?? null,
-            transparent: false,
-            opacity: 1.0,
+            transparent: true,
+            opacity: 0.88,
             side: THREE.DoubleSide,
             blending: THREE.NormalBlending,
-            depthWrite: true,
+            depthWrite: false,
           })
         );
         sp.position.set(Math.cos(ang) * 1.15, 0.25, Math.sin(ang) * 1.15);
@@ -1133,10 +1218,10 @@ export class VFXManager {
         shockTorusGeo,
         new THREE.MeshBasicMaterial({
           color: 0xfef08a,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.88,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       mesh.visible = false;
@@ -1151,11 +1236,11 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0x06b6d4,
           map: this.atlas.taperedSlashTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.86,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       const inner = new THREE.Mesh(
@@ -1163,11 +1248,11 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xfef9c3,
           map: this.atlas.taperedSlashTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.92,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       group.add(outer, inner);
@@ -1217,11 +1302,11 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0x06b6d4,
           map: this.atlas.scrollingEnergyTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.84,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       glowStrip.scale.set(2.1, 1, 3.2);
@@ -1245,12 +1330,11 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xffffff,
           map: this.atlas.shockRingTex ?? null,
-          transparent: false,
-          alphaTest: 0.38,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.88,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       mesh.rotation.x = -Math.PI * 0.5;
@@ -1265,11 +1349,11 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xffffff,
           map: this.atlas.taperedSlashTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.88,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       const inner = new THREE.Mesh(
@@ -1277,11 +1361,11 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xfef9c3,
           map: this.atlas.taperedSlashTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.92,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       mesh.add(inner);
@@ -1295,10 +1379,10 @@ export class VFXManager {
         flashGeo,
         new THREE.MeshBasicMaterial({
           color: 0xfef9c3,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.92,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       mesh.visible = false;
@@ -1312,11 +1396,11 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0x2dd4bf,
           map: this.atlas.scrollingWindTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.86,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       mesh.visible = false;
@@ -1339,10 +1423,10 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xfef08a,
           map: this.atlas.taperedSlashTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.88,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       mesh.visible = false;
@@ -1355,10 +1439,10 @@ export class VFXManager {
         sparkGeo,
         new THREE.MeshBasicMaterial({
           color: 0xfef08a,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.92,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       mesh.visible = false;
@@ -1380,11 +1464,10 @@ export class VFXManager {
         new THREE.SpriteMaterial({
           color: 0x1c1917,
           map: this.atlas.smokePuffTex ?? null,
-          transparent: false,
-          alphaTest: 0.38,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.84,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       sprite.visible = false;
@@ -1399,7 +1482,7 @@ export class VFXManager {
         maxLife: 0.55,
         startScale: 0.5,
         endScale: 1.6,
-        baseOpacity: 1.0,
+        baseOpacity: 0.84,
       });
     }
 
@@ -1409,12 +1492,12 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xf97316,
           map: this.atlas.spiderwebCraterTex ?? null,
-          transparent: false,
-          alphaTest: 0.36,
-          opacity: 1.0,
+          transparent: true,
+          alphaTest: 0.14,
+          opacity: 0.86,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
           polygonOffset: true,
           polygonOffsetFactor: -1,
           polygonOffsetUnits: -1,
@@ -1474,15 +1557,15 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0x2dd4bf,
           map: this.atlas.scrollingEnergyTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.82,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       mesh.visible = false;
       scene.add(mesh);
-      this.ghosts.push({ mesh, vx: 0, vy: 0, vz: 0, life: 0, maxLife: 0.3, baseOpacity: 1.0 });
+      this.ghosts.push({ mesh, vx: 0, vy: 0, vz: 0, life: 0, maxLife: 0.3, baseOpacity: 0.82 });
     }
 
     for (let i = 0; i < 3; i++) {
@@ -1491,31 +1574,31 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xfef9c3,
           map: this.atlas.scrollingEnergyTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.90,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       const coilA = new THREE.Mesh(
         coilGeoA,
         new THREE.MeshBasicMaterial({
           color: 0xfacc15,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.86,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       const coilB = new THREE.Mesh(
         coilGeoB,
         new THREE.MeshBasicMaterial({
           color: 0x06b6d4,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.86,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       mesh.add(coilA, coilB);
@@ -1530,11 +1613,11 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xfacc15,
           map: this.atlas.scrollingTurbulenceTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.86,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       mesh.visible = false;
@@ -1549,17 +1632,17 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0x38bdf8,
           map: this.atlas.taperedSlashTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.90,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       mesh.frustumCulled = false;
       mesh.visible = false;
       scene.add(mesh);
-      this.lightningSplines.push({ mesh, life: 0, maxLife: 0.24, peakOpacity: 1.0 });
+      this.lightningSplines.push({ mesh, life: 0, maxLife: 0.24, peakOpacity: 0.90 });
     }
 
     for (let i = 0; i < 3; i++) {
@@ -1570,11 +1653,10 @@ export class VFXManager {
           new THREE.SpriteMaterial({
             color: 0x1e293b,
             map: this.atlas.smokePuffTex ?? null,
-            transparent: false,
-            alphaTest: 0.36,
-            opacity: 1.0,
+            transparent: true,
+            opacity: 0.86,
             blending: THREE.NormalBlending,
-            depthWrite: true,
+            depthWrite: false,
           })
         );
         puff.position.set(Math.cos(ang) * 4.5, (c % 2) * 1.1, Math.sin(ang) * 4.5);
@@ -1590,11 +1672,11 @@ export class VFXManager {
       const group = new THREE.Group();
       const mat = new THREE.MeshBasicMaterial({
         color: 0xc084fc,
-        transparent: false,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.88,
         side: THREE.DoubleSide,
         blending: THREE.NormalBlending,
-        depthWrite: true,
+        depthWrite: false,
       });
       const r1 = new THREE.Mesh(glyphRingGeo, mat);
       const r2 = new THREE.Mesh(glyphRingGeo, mat.clone());
@@ -1612,10 +1694,10 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xfacc15,
           map: this.atlas.taperedSlashTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.88,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       mesh.visible = false;
@@ -1627,11 +1709,11 @@ export class VFXManager {
       const group = new THREE.Group();
       const mat1 = new THREE.MeshBasicMaterial({
         color: 0xfacc15,
-        transparent: false,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.88,
         side: THREE.DoubleSide,
         blending: THREE.NormalBlending,
-        depthWrite: true,
+        depthWrite: false,
       });
       const outer = new THREE.Mesh(this.runeOctGeo, mat1);
       outer.rotation.x = -Math.PI * 0.5;
@@ -1650,15 +1732,15 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xfacc15,
           map: this.atlas.coreGlowTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.86,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       mesh.visible = false;
       scene.add(mesh);
-      this.glowHalos.push({ mesh, life: 0, maxLife: 0.25, baseScale: 1.5, peakOpacity: 1.0 });
+      this.glowHalos.push({ mesh, life: 0, maxLife: 0.25, baseScale: 1.5, peakOpacity: 0.86 });
     }
 
     this.eventGroup = new THREE.Group();
@@ -1731,11 +1813,11 @@ export class VFXManager {
         this.zoneRingGeo,
         new THREE.MeshBasicMaterial({
           color: 0x38bdf8,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.88,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       ring.rotation.x = -Math.PI * 0.5;
@@ -1744,12 +1826,11 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0x38bdf8,
           map: this.atlas.scrollingTurbulenceTex ?? null,
-          transparent: false,
-          alphaTest: 0.36,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.62,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       disc.rotation.x = -Math.PI * 0.5;
@@ -1757,11 +1838,11 @@ export class VFXManager {
         this.zoneRingGeo,
         new THREE.MeshBasicMaterial({
           color: 0x38bdf8,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.84,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       extraRing.rotation.x = -Math.PI * 0.5;
@@ -1769,11 +1850,11 @@ export class VFXManager {
         this.decoySilhouetteGeo,
         new THREE.MeshBasicMaterial({
           color: 0x1e1b4b,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.90,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       const tripwireMesh = new THREE.Mesh(
@@ -1781,11 +1862,11 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xfacc15,
           map: this.atlas.scrollingEnergyTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.88,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       group.add(ring, disc, extraRing, decoyMesh, tripwireMesh);
@@ -1800,12 +1881,11 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color,
           map: isFill ? (this.atlas.spiderwebCraterTex ?? null) : null,
-          transparent: false,
-          alphaTest: isFill ? 0.38 : 0,
-          opacity: 1.0,
+          transparent: true,
+          opacity: isFill ? 0.56 : 0.82,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         });
       const circleBorder = new THREE.Mesh(this.zoneRingGeo, mkMat(0xf43f5e));
       circleBorder.rotation.x = -Math.PI * 0.5;
@@ -1813,11 +1893,11 @@ export class VFXManager {
       circleFill.rotation.x = -Math.PI * 0.5;
       const circleRune = new THREE.Mesh(this.runeOctGeo, new THREE.MeshBasicMaterial({
         color: 0xffffff,
-        transparent: false,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.78,
         side: THREE.DoubleSide,
         blending: THREE.NormalBlending,
-        depthWrite: true,
+        depthWrite: false,
       }));
       circleRune.rotation.x = -Math.PI * 0.5;
       const lineBorder = new THREE.Mesh(this.unitPlaneGeo, mkMat(0xf43f5e, true));
@@ -1847,10 +1927,10 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xfef9c3,
           map: this.atlas.coreGlowTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.94,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       const aura = new THREE.Mesh(
@@ -1858,20 +1938,20 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xea580c,
           map: this.atlas.scrollingMagmaTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.86,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       const halo = new THREE.Mesh(
         this.solarHaloGeo,
         new THREE.MeshBasicMaterial({
           color: 0xf59e0b,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.88,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       group.add(core, aura, halo);
@@ -2050,6 +2130,150 @@ export class VFXManager {
       this.itemDropPool.push({ id: null, group, crate, ring, runeRing, beacon, badgeSprite });
     }
 
+    const chestBoxGeo = new THREE.BoxGeometry(1.15, 0.56, 0.78);
+    const chestLidGeo = new THREE.BoxGeometry(1.22, 0.26, 0.84);
+    chestLidGeo.translate(0, 0.13, 0.42);
+    const gunBodyGeo = new THREE.BoxGeometry(0.24, 0.24, 0.76);
+    const gunBarrelGeo = new THREE.BoxGeometry(0.11, 0.11, 0.58);
+    this.sharedGeos.push(chestBoxGeo, chestLidGeo, gunBodyGeo, gunBarrelGeo);
+
+    for (let i = 0; i < 12; i++) {
+      const group = new THREE.Group();
+      const base = new THREE.Mesh(
+        chestBoxGeo,
+        new THREE.MeshStandardMaterial({
+          color: 0x1e293b,
+          emissive: 0xf59e0b,
+          emissiveIntensity: 0.35,
+          roughness: 0.35,
+          metalness: 0.6,
+        })
+      );
+      base.position.y = 0.28;
+      const lidPivot = new THREE.Group();
+      lidPivot.position.set(0, 0.56, -0.42);
+      const lid = new THREE.Mesh(
+        chestLidGeo,
+        new THREE.MeshStandardMaterial({
+          color: 0xfacc15,
+          emissive: 0xf59e0b,
+          emissiveIntensity: 0.65,
+          roughness: 0.28,
+          metalness: 0.72,
+        })
+      );
+      lidPivot.add(lid);
+      const ring = new THREE.Mesh(
+        this.pickupRingGeo,
+        new THREE.MeshBasicMaterial({
+          color: 0xfacc15,
+          transparent: false,
+          opacity: 1.0,
+          side: THREE.DoubleSide,
+          blending: THREE.NormalBlending,
+          depthWrite: true,
+        })
+      );
+      ring.rotation.x = -Math.PI * 0.5;
+      ring.position.y = 0.04;
+      ring.scale.setScalar(1.9);
+      const beacon = new THREE.Mesh(
+        pickupBeaconGeo,
+        new THREE.MeshBasicMaterial({
+          color: 0xfacc15,
+          map: this.atlas.scrollingEnergyTex ?? null,
+          transparent: true,
+          opacity: 0.55,
+          side: THREE.DoubleSide,
+          blending: THREE.NormalBlending,
+          depthWrite: false,
+        })
+      );
+      const badgeSprite = new THREE.Sprite(
+        new THREE.SpriteMaterial({
+          map: this.chestBadgeTexs[1] ?? null,
+          transparent: false,
+          alphaTest: 0.45,
+          opacity: 1.0,
+          depthWrite: false,
+          depthTest: false,
+        })
+      );
+      badgeSprite.position.set(0, 1.75, 0);
+      badgeSprite.scale.set(2.45, 0.58, 1);
+      group.add(base, lidPivot, ring, beacon, badgeSprite);
+      group.visible = false;
+      scene.add(group);
+      this.supplyChestPool.push({ id: null, group, base, lidPivot, lid, ring, beacon, badgeSprite });
+    }
+
+    for (let i = 0; i < 16; i++) {
+      const group = new THREE.Group();
+      const body = new THREE.Mesh(
+        gunBodyGeo,
+        new THREE.MeshStandardMaterial({
+          color: 0x38bdf8,
+          emissive: 0x38bdf8,
+          emissiveIntensity: 0.85,
+          roughness: 0.22,
+          metalness: 0.75,
+        })
+      );
+      const barrel = new THREE.Mesh(
+        gunBarrelGeo,
+        new THREE.MeshStandardMaterial({
+          color: 0xe2e8f0,
+          emissive: 0xffffff,
+          emissiveIntensity: 0.4,
+          roughness: 0.25,
+          metalness: 0.85,
+        })
+      );
+      barrel.position.set(0, 0.04, 0.52);
+      const ring = new THREE.Mesh(
+        this.pickupRingGeo,
+        new THREE.MeshBasicMaterial({
+          color: 0x38bdf8,
+          transparent: false,
+          opacity: 1.0,
+          side: THREE.DoubleSide,
+          blending: THREE.NormalBlending,
+          depthWrite: true,
+        })
+      );
+      ring.rotation.x = -Math.PI * 0.5;
+      ring.position.y = -0.32;
+      ring.scale.setScalar(1.35);
+      const beacon = new THREE.Mesh(
+        pickupBeaconGeo,
+        new THREE.MeshBasicMaterial({
+          color: 0x38bdf8,
+          map: this.atlas.scrollingEnergyTex ?? null,
+          transparent: true,
+          opacity: 0.48,
+          side: THREE.DoubleSide,
+          blending: THREE.NormalBlending,
+          depthWrite: false,
+        })
+      );
+      const badgeSprite = new THREE.Sprite(
+        new THREE.SpriteMaterial({
+          map: this.gunBadgeTexs.pistol ?? null,
+          transparent: false,
+          alphaTest: 0.45,
+          opacity: 1.0,
+          depthWrite: false,
+          depthTest: false,
+        })
+      );
+      badgeSprite.position.set(0, 1.48, 0);
+      badgeSprite.scale.set(2.3, 0.58, 1);
+      group.add(body, barrel, ring, beacon, badgeSprite);
+      group.visible = false;
+      scene.add(group);
+      this.gunDropPool.push({ id: null, group, body, barrel, ring, beacon, badgeSprite });
+    }
+
     for (let i = 0; i < 8; i++) {
       const group = new THREE.Group();
       const fist = new THREE.Mesh(
@@ -2069,10 +2293,10 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xf97316,
           map: this.atlas.scrollingMagmaTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.86,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       group.add(fist, aura);
@@ -2088,6 +2312,10 @@ export class VFXManager {
         age: 0,
         duration: 0.26,
         exploded: false,
+        primaryHex: 0xdc2626,
+        secondaryHex: 0xea580c,
+        coreHex: 0xfbbf24,
+        smokeHex: 0x1c1917,
       });
     }
 
@@ -2097,11 +2325,11 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xfef08a,
           map: this.atlas.scrollingTurbulenceTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.88,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       const coreMesh = new THREE.Mesh(
@@ -2109,11 +2337,11 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xfef9c3,
           map: this.atlas.coreGlowTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.92,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       coreMesh.scale.setScalar(0.38);
@@ -2127,10 +2355,10 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xfacc15,
           map: this.atlas.taperedSlashTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.88,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       tether.visible = false;
@@ -2285,10 +2513,10 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xfef9c3,
           map: this.atlas.coreGlowTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.94,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       chargeCore.position.set(0, 0, 0.9);
@@ -2297,11 +2525,10 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0x06b6d4,
           map: this.atlas.scrollingEnergyTex ?? null,
-          transparent: false,
-          alphaTest: 0.42,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.86,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       chargeAura.position.set(0, 0, 0.9);
@@ -2310,10 +2537,10 @@ export class VFXManager {
         kameRingGeo,
         new THREE.MeshBasicMaterial({
           color: 0xfacc15,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.90,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       chargeRingA.position.set(0, 0, 0.9);
@@ -2321,10 +2548,10 @@ export class VFXManager {
         kameRingGeo,
         new THREE.MeshBasicMaterial({
           color: 0x06b6d4,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.88,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       chargeRingB.position.set(0, 0, 0.9);
@@ -2333,11 +2560,11 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xfef9c3,
           map: this.atlas.taperedSlashTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.92,
           side: THREE.FrontSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       const outerBeam = new THREE.Mesh(
@@ -2345,32 +2572,31 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0x06b6d4,
           map: this.atlas.scrollingEnergyTex ?? null,
-          transparent: false,
-          alphaTest: 0.42,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.84,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       const kCoilA = new THREE.Mesh(
         kameCoilGeoA,
         new THREE.MeshBasicMaterial({
           color: 0x06b6d4,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.88,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       const kCoilB = new THREE.Mesh(
         kameCoilGeoB,
         new THREE.MeshBasicMaterial({
           color: 0xfef08a,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.88,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       const scorchStrip = new THREE.Mesh(
@@ -2378,12 +2604,11 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xf59e0b,
           map: this.atlas.scrollingEnergyTex ?? null,
-          transparent: false,
-          alphaTest: 0.35,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.84,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       scorchStrip.scale.set(AWAKENING_CONFIG.JM_KAMEHAMEHA_WIDTH * 1.05, 1, AWAKENING_CONFIG.JM_KAMEHAMEHA_RANGE);
@@ -2421,10 +2646,10 @@ export class VFXManager {
           kameRingGeo,
           new THREE.MeshBasicMaterial({
             color: r % 2 === 0 ? 0xfacc15 : 0x06b6d4,
-            transparent: false,
-            opacity: 1.0,
+            transparent: true,
+            opacity: 0.88,
             blending: THREE.NormalBlending,
-            depthWrite: true,
+            depthWrite: false,
           })
         );
         kameGroup.add(ring);
@@ -2467,11 +2692,11 @@ export class VFXManager {
         this.zoneRingGeo,
         new THREE.MeshBasicMaterial({
           color: 0xfacc15,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.88,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       iceRing.rotation.x = -Math.PI * 0.5;
@@ -2481,12 +2706,11 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0x06b6d4,
           map: this.atlas.scrollingEnergyTex ?? null,
-          transparent: false,
-          alphaTest: 0.44,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.62,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       iceDome.position.y = 0.25;
@@ -2500,21 +2724,21 @@ export class VFXManager {
           new THREE.MeshBasicMaterial({
             color: p % 2 === 0 ? 0x06b6d4 : 0xfacc15,
             map: this.atlas.scrollingEnergyTex ?? null,
-            transparent: false,
-            opacity: 1.0,
+            transparent: true,
+            opacity: 0.88,
             side: THREE.DoubleSide,
             blending: THREE.NormalBlending,
-            depthWrite: true,
+            depthWrite: false,
           })
         );
         const pCore = new THREE.Mesh(
           icePillarGeo,
           new THREE.MeshBasicMaterial({
             color: 0xfef9c3,
-            transparent: false,
-            opacity: 1.0,
+            transparent: true,
+            opacity: 0.92,
             blending: THREE.NormalBlending,
-            depthWrite: true,
+            depthWrite: false,
           })
         );
         pCore.scale.set(0.32, 0.92, 0.32);
@@ -2536,11 +2760,11 @@ export class VFXManager {
         this.zoneRingGeo,
         new THREE.MeshBasicMaterial({
           color: 0xa855f7,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.88,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       kOuter.rotation.x = -Math.PI * 0.5;
@@ -2548,11 +2772,11 @@ export class VFXManager {
         this.runeOctGeo,
         new THREE.MeshBasicMaterial({
           color: 0xd8b4fe,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.86,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       kRune.rotation.x = -Math.PI * 0.5;
@@ -2561,12 +2785,11 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0x09090b,
           map: this.atlas.smokePuffTex ?? null,
-          transparent: false,
-          alphaTest: 0.35,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.72,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       kDisc.rotation.x = -Math.PI * 0.5;
@@ -2592,10 +2815,10 @@ export class VFXManager {
           new THREE.MeshBasicMaterial({
             color: s % 2 === 0 ? 0xddd6fe : 0xa855f7,
             map: this.atlas.taperedSlashTex ?? null,
-            transparent: false,
-            opacity: 1.0,
+            transparent: true,
+            opacity: 0.88,
             blending: THREE.NormalBlending,
-            depthWrite: true,
+            depthWrite: false,
           })
         );
         khenGroup.add(sl);
@@ -2635,10 +2858,10 @@ export class VFXManager {
           flashGeo,
           new THREE.MeshBasicMaterial({
             color: 0xfef08a,
-            transparent: false,
-            opacity: 1.0,
+            transparent: true,
+            opacity: 0.90,
             blending: THREE.NormalBlending,
-            depthWrite: true,
+            depthWrite: false,
           })
         );
         const tr = new THREE.Mesh(
@@ -2646,10 +2869,10 @@ export class VFXManager {
           new THREE.MeshBasicMaterial({
             color: 0xf59e0b,
             map: this.atlas.taperedSlashTex ?? null,
-            transparent: false,
-            opacity: 1.0,
+            transparent: true,
+            opacity: 0.88,
             blending: THREE.NormalBlending,
-            depthWrite: true,
+            depthWrite: false,
           })
         );
         damenGroup.add(gun, flash, tr);
@@ -2661,18 +2884,18 @@ export class VFXManager {
       scene.add(damenGroup);
       this.damenArsenalRigs.push({ group: damenGroup, guns, flashes, tracers: dTracers });
 
-      // 5. Marjohn Colossal Typhoon Rig (Solid Multi-layered Twisted Vortex + 3D Spiral Wind Ribbons)
+      // 5. Marjohn Colossal Typhoon Rig (Layered Twisted Vortex + 3D Spiral Wind Ribbons)
       const marjGroup = new THREE.Group();
       const outerFunnel = new THREE.Mesh(
         this.tornadoGeo,
         new THREE.MeshBasicMaterial({
           color: 0x0d9488,
           map: this.atlas.scrollingWindTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.84,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       const innerFunnel = new THREE.Mesh(
@@ -2680,11 +2903,11 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0x5eead4,
           map: this.atlas.scrollingWindTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.88,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       const ribbons: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>[] = [];
@@ -2694,11 +2917,11 @@ export class VFXManager {
           new THREE.MeshBasicMaterial({
             color: r % 2 === 0 ? 0x2dd4bf : 0xe2e8f0,
             map: this.atlas.taperedSlashTex ?? null,
-            transparent: false,
-            opacity: 1.0,
+            transparent: true,
+            opacity: 0.88,
             side: THREE.DoubleSide,
             blending: THREE.NormalBlending,
-            depthWrite: true,
+            depthWrite: false,
           })
         );
         rb.rotation.y = (r / 4) * Math.PI * 2;
@@ -2709,11 +2932,11 @@ export class VFXManager {
         this.zoneRingGeo,
         new THREE.MeshBasicMaterial({
           color: 0x2dd4bf,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.88,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       mRing.rotation.x = -Math.PI * 0.5;
@@ -2723,17 +2946,17 @@ export class VFXManager {
       scene.add(marjGroup);
       this.marjohnTyphoonRigs.push({ group: marjGroup, outerFunnel, innerFunnel, ribbons, groundRing: mRing });
 
-      // 6. Prime Crimson Sky Meteor Rig (Solid Molten Meteor Cones)
+      // 6. Prime Crimson Sky Meteor Rig (Molten Meteor Cones + Aura)
       const primeGroup = new THREE.Group();
       const auraSphere = new THREE.Mesh(
         this.solarAuraGeo,
         new THREE.MeshBasicMaterial({
           color: 0xdc2626,
           map: this.atlas.scrollingMagmaTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.84,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       const targetGroup = new THREE.Group();
@@ -2741,11 +2964,11 @@ export class VFXManager {
         this.zoneRingGeo,
         new THREE.MeshBasicMaterial({
           color: 0xdc2626,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.88,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       targetRing.rotation.x = -Math.PI * 0.5;
@@ -2754,12 +2977,11 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xea580c,
           map: this.atlas.scrollingMagmaTex ?? null,
-          transparent: false,
-          alphaTest: 0.35,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.64,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       targetDisc.rotation.x = -Math.PI * 0.5;
@@ -2787,17 +3009,17 @@ export class VFXManager {
       this.primeMeteorRigs.push({ group: primeGroup, auraSphere, targetGroup, targetRing, targetDisc, meteors });
     }
 
-    // Pre-allocated Hold-Drag Ground Aim Reticle (Solid crisp border & terrain markers)
+    // Pre-allocated Hold-Drag Ground Aim Reticle (Bold crisp border & terrain markers)
     this.aimGroup = new THREE.Group();
     this.aimPointRing = new THREE.Mesh(
       this.zoneRingGeo,
       new THREE.MeshBasicMaterial({
         color: 0x38bdf8,
-        transparent: false,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.84,
         side: THREE.DoubleSide,
         blending: THREE.NormalBlending,
-        depthWrite: true,
+        depthWrite: false,
         polygonOffset: true,
         polygonOffsetFactor: -3,
         polygonOffsetUnits: -3,
@@ -2808,11 +3030,11 @@ export class VFXManager {
       this.runeOctGeo,
       new THREE.MeshBasicMaterial({
         color: 0xe0f2fe,
-        transparent: false,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.80,
         side: THREE.DoubleSide,
         blending: THREE.NormalBlending,
-        depthWrite: true,
+        depthWrite: false,
         polygonOffset: true,
         polygonOffsetFactor: -3,
         polygonOffsetUnits: -3,
@@ -2824,12 +3046,11 @@ export class VFXManager {
       new THREE.MeshBasicMaterial({
         color: 0x0c4a6e,
         map: this.atlas.scrollingEnergyTex ?? null,
-        transparent: false,
-        alphaTest: 0.45,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.62,
         side: THREE.DoubleSide,
         blending: THREE.NormalBlending,
-        depthWrite: true,
+        depthWrite: false,
         polygonOffset: true,
         polygonOffsetFactor: -2,
         polygonOffsetUnits: -2,
@@ -2840,11 +3061,11 @@ export class VFXManager {
       this.unitPlaneGeo,
       new THREE.MeshBasicMaterial({
         color: 0x38bdf8,
-        transparent: false,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.78,
         side: THREE.DoubleSide,
         blending: THREE.NormalBlending,
-        depthWrite: true,
+        depthWrite: false,
         polygonOffset: true,
         polygonOffsetFactor: -2,
         polygonOffsetUnits: -2,
@@ -2854,21 +3075,21 @@ export class VFXManager {
       aimArrowGeo,
       new THREE.MeshBasicMaterial({
         color: 0xe0f2fe,
-        transparent: false,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.88,
         side: THREE.DoubleSide,
         blending: THREE.NormalBlending,
-        depthWrite: true,
+        depthWrite: false,
       })
     );
     this.aimLineOriginRing = new THREE.Mesh(
       this.zoneRingGeo,
       new THREE.MeshBasicMaterial({
         color: 0xffffff,
-        transparent: false,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.82,
         side: THREE.DoubleSide,
-        depthWrite: true,
+        depthWrite: false,
         polygonOffset: true,
         polygonOffsetFactor: -2,
         polygonOffsetUnits: -2,
@@ -2880,12 +3101,11 @@ export class VFXManager {
       new THREE.MeshBasicMaterial({
         color: 0xfacc15,
         map: this.atlas.scrollingEnergyTex ?? null,
-        transparent: false,
-        alphaTest: 0.42,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.64,
         side: THREE.DoubleSide,
         blending: THREE.NormalBlending,
-        depthWrite: true,
+        depthWrite: false,
         polygonOffset: true,
         polygonOffsetFactor: -2,
         polygonOffsetUnits: -2,
@@ -2909,11 +3129,11 @@ export class VFXManager {
         this.unitPlaneGeo,
         new THREE.MeshBasicMaterial({
           color: 0x38bdf8,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.78,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
           polygonOffset: true,
           polygonOffsetFactor: -3,
           polygonOffsetUnits: -3,
@@ -2934,10 +3154,10 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xfacc15,
           map: this.atlas.coreGlowTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.84,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       dot.visible = false;
@@ -3060,10 +3280,10 @@ export class VFXManager {
       new THREE.MeshBasicMaterial({
         color: 0xfacc15,
         map: this.atlas.taperedSlashTex ?? null,
-        transparent: false,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.84,
         blending: THREE.NormalBlending,
-        depthWrite: true,
+        depthWrite: false,
       })
     );
     this.aimDropLine.visible = false;
@@ -3076,11 +3296,11 @@ export class VFXManager {
       rangeRingGeo,
       new THREE.MeshBasicMaterial({
         color: 0x38bdf8,
-        transparent: false,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.76,
         side: THREE.DoubleSide,
         blending: THREE.NormalBlending,
-        depthWrite: true,
+        depthWrite: false,
         polygonOffset: true,
         polygonOffsetFactor: -3,
         polygonOffsetUnits: -3,
@@ -3090,7 +3310,7 @@ export class VFXManager {
     this.aimRangeRing.visible = false;
     scene.add(this.aimRangeRing);
 
-    // Pre-allocated Domain Cast Stage Overlay (Solid BackSide Dome + Crisp Ground Rings)
+    // Pre-allocated Domain Cast Stage Overlay (BackSide Dome + Crisp Ground Rings)
     this.domainCastGroup = new THREE.Group();
     const domDomeGeo = createTaperedConeShellGeometry(0.18, 1.0, 0.94, 32, 8, 0.38);
     domDomeGeo.translate(0, 0.47, 0);
@@ -3111,11 +3331,11 @@ export class VFXManager {
       this.zoneRingGeo,
       new THREE.MeshBasicMaterial({
         color: 0x38bdf8,
-        transparent: false,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.86,
         side: THREE.DoubleSide,
         blending: THREE.NormalBlending,
-        depthWrite: true,
+        depthWrite: false,
       })
     );
     this.domainCastRing.rotation.x = -Math.PI * 0.5;
@@ -3126,11 +3346,10 @@ export class VFXManager {
       new THREE.MeshBasicMaterial({
         color: 0x0f172a,
         map: this.atlas.scrollingEnergyTex ?? null,
-        transparent: false,
-        alphaTest: 0.45,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.60,
         side: THREE.DoubleSide,
-        depthWrite: true,
+        depthWrite: false,
       })
     );
     this.domainCastDisc.rotation.x = -Math.PI * 0.5;
@@ -3140,11 +3359,11 @@ export class VFXManager {
       this.runeOctGeo,
       new THREE.MeshBasicMaterial({
         color: 0xfef08a,
-        transparent: false,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.84,
         side: THREE.DoubleSide,
         blending: THREE.NormalBlending,
-        depthWrite: true,
+        depthWrite: false,
       })
     );
     this.domainCastSealRing.rotation.x = -Math.PI * 0.5;
@@ -3155,11 +3374,10 @@ export class VFXManager {
       new THREE.MeshBasicMaterial({
         color: 0xa855f7,
         map: this.atlas.scrollingEnergyTex ?? null,
-        transparent: false,
-        alphaTest: 0.38,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.56,
         side: THREE.BackSide,
-        depthWrite: true,
+        depthWrite: false,
       })
     );
 
@@ -3172,17 +3390,17 @@ export class VFXManager {
     this.domainCastGroup.visible = false;
     scene.add(this.domainCastGroup);
 
-    // 3D Domain Expansion Environment Manifestation (Solid BackSide Dome + Solid Arena Floor Accents)
+    // 3D Domain Expansion Environment Manifestation (BackSide Dome + Crisp Arena Floor Accents)
     this.domainGroup = new THREE.Group();
     this.domainDome = new THREE.Mesh(
       domDomeGeo,
       new THREE.MeshBasicMaterial({
         color: 0xa855f7,
         map: this.atlas.scrollingTurbulenceTex ?? null,
-        transparent: false,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.56,
         side: THREE.BackSide,
-        depthWrite: true,
+        depthWrite: false,
       })
     );
     const crispDomainRingGeo = new THREE.RingGeometry(0.964, 1.0, 64);
@@ -3193,10 +3411,10 @@ export class VFXManager {
       crispDomainRingGeo,
       new THREE.MeshBasicMaterial({
         color: 0xe879f9,
-        transparent: false,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.88,
         side: THREE.DoubleSide,
-        depthWrite: true,
+        depthWrite: false,
       })
     );
     this.domainBarrierRing.rotation.x = -Math.PI * 0.5;
@@ -3206,11 +3424,10 @@ export class VFXManager {
       new THREE.MeshBasicMaterial({
         color: 0x1e1b4b,
         map: this.atlas.scrollingTurbulenceTex ?? null,
-        transparent: false,
-        alphaTest: 0.42,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.62,
         side: THREE.DoubleSide,
-        depthWrite: true,
+        depthWrite: false,
       })
     );
     this.domainFloorDisc.rotation.x = -Math.PI * 0.5;
@@ -3219,10 +3436,10 @@ export class VFXManager {
       crispOctRuneGeo,
       new THREE.MeshBasicMaterial({
         color: 0xfef08a,
-        transparent: false,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.84,
         side: THREE.DoubleSide,
-        depthWrite: true,
+        depthWrite: false,
       })
     );
     this.domainInnerRune.rotation.x = -Math.PI * 0.5;
@@ -3239,10 +3456,10 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xdc2626,
           map: this.atlas.scrollingTurbulenceTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.84,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       this.domainGroup.add(pillar);
@@ -3277,11 +3494,11 @@ export class VFXManager {
       const visorMat = new THREE.MeshBasicMaterial({
         color: 0xddd6fe,
         map: this.atlas.taperedSlashTex ?? null,
-        transparent: false,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.92,
         side: THREE.DoubleSide,
         blending: THREE.NormalBlending,
-        depthWrite: true,
+        depthWrite: false,
       });
       const armMat = new THREE.MeshBasicMaterial({
         color: 0x3b0764,
@@ -3292,11 +3509,11 @@ export class VFXManager {
       });
       const auraMat = new THREE.MeshBasicMaterial({
         color: 0x7e22ce,
-        transparent: false,
-        opacity: 1.0,
+        transparent: true,
+        opacity: 0.88,
         side: THREE.DoubleSide,
         blending: THREE.NormalBlending,
-        depthWrite: true,
+        depthWrite: false,
       });
       const torso = new THREE.Mesh(cloneParts.cloakTorsoGeo, bodyMat);
       torso.position.y = 0.92;
@@ -3319,7 +3536,7 @@ export class VFXManager {
       this.khenClonePool.push({ group: cGroup, torso, head, visor, leftArm, rightArm, auraRing });
     }
 
-    // Pre-allocated JM Edge-to-Edge Golden-Cyan Permanent Energy Web Lines (28 solid beams, y >= 0.25)
+    // Pre-allocated JM Edge-to-Edge Golden-Cyan Permanent Energy Web Lines (28 crisp beams, y >= 0.25)
     for (let i = 0; i < 28; i++) {
       const wGroup = new THREE.Group();
       const outer = new THREE.Mesh(
@@ -3327,11 +3544,11 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0x06b6d4,
           map: this.atlas.scrollingEnergyTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.78,
           side: THREE.DoubleSide,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       const core = new THREE.Mesh(
@@ -3339,10 +3556,10 @@ export class VFXManager {
         new THREE.MeshBasicMaterial({
           color: 0xfef08a,
           map: this.atlas.taperedSlashTex ?? null,
-          transparent: false,
-          opacity: 1.0,
+          transparent: true,
+          opacity: 0.88,
           blending: THREE.NormalBlending,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
       wGroup.add(outer, core);
@@ -3713,9 +3930,9 @@ export class VFXManager {
           color: 0xfacc15,
           side: THREE.DoubleSide,
           transparent: true,
-          opacity: 0.9,
+          opacity: 0.90,
           depthWrite: false,
-          blending: THREE.AdditiveBlending,
+          blending: THREE.NormalBlending,
         })
       );
       baseCircle.rotation.x = -Math.PI * 0.5;
@@ -3728,9 +3945,9 @@ export class VFXManager {
           color: 0x38bdf8,
           side: THREE.DoubleSide,
           transparent: true,
-          opacity: 0.82,
+          opacity: 0.88,
           depthWrite: false,
-          blending: THREE.AdditiveBlending,
+          blending: THREE.NormalBlending,
         })
       );
       baseRune.rotation.x = -Math.PI * 0.5;
@@ -3743,9 +3960,9 @@ export class VFXManager {
           color: 0xfde047,
           side: THREE.DoubleSide,
           transparent: true,
-          opacity: 0.18,
+          opacity: 0.62,
           depthWrite: false,
-          blending: THREE.AdditiveBlending,
+          blending: THREE.NormalBlending,
         })
       );
       baseDisc.rotation.x = -Math.PI * 0.5;
@@ -3882,7 +4099,7 @@ export class VFXManager {
     const halo = this.glowHalos[this.lightCursor % this.glowHalos.length];
     this.lightCursor++;
     const scale = THREE.MathUtils.clamp(distance * 0.12, 0.95, 2.8);
-    const peakOpacity = clampAdditiveOpacity(intensity * 0.088);
+    const peakOpacity = clampAdditiveOpacity(intensity * 0.12);
     halo.mesh.position.set(x, y, z);
     halo.mesh.scale.setScalar(scale);
     halo.mesh.material.color.setHex(colorHex);
@@ -3909,7 +4126,7 @@ export class VFXManager {
     width = 0.28,
     jitter = 0.55,
     duration = 0.22,
-    peakOpacity = 0.80
+    peakOpacity = 0.90
   ): void {
     const item = this.lightningSplines[this.lightningCursor % this.lightningSplines.length];
     const seed = this.lightningCursor * 1.73 + 0.37;
@@ -3932,7 +4149,7 @@ export class VFXManager {
     fl.mesh.rotation.set(Math.random() * 2, Math.random() * 2, Math.random() * 2);
     fl.mesh.scale.setScalar(0.28);
     fl.mesh.material.color.setHex(colorHex);
-    fl.mesh.material.opacity = 0.82;
+    fl.mesh.material.opacity = 0.92;
     fl.mesh.visible = true;
     fl.life = duration;
     fl.maxLife = duration;
@@ -3955,7 +4172,7 @@ export class VFXManager {
     sw.mesh.position.set(x, y + 0.26, z);
     sw.mesh.rotation.set(tiltX, 0, Math.random() * Math.PI);
     sw.mesh.material.color.setHex(colorHex);
-    sw.mesh.material.opacity = 0.78;
+    sw.mesh.material.opacity = 0.88;
     sw.startScale = reverse ? maxRadius : 0.45;
     sw.mesh.scale.setScalar(sw.startScale);
     sw.mesh.visible = true;
@@ -3975,23 +4192,26 @@ export class VFXManager {
     tilt = Math.PI * 0.42,
     spinSpeed = 0,
     rollZ = (Math.random() - 0.5) * 0.55,
-    duration = 0.24
+    duration = 0.24,
+    innerHex?: number
   ): void {
     const sl = this.slashes[this.slashCursor % this.slashes.length];
     this.slashCursor++;
     sl.mesh.position.set(x, y, z);
     sl.mesh.rotation.set(tilt, rotY, rollZ);
-    sl.mesh.scale.setScalar(scale);
+    sl.mesh.scale.setScalar(scale * 0.92);
     sl.mesh.material.color.setHex(colorHex);
-    sl.mesh.material.opacity = 0.78;
+    sl.mesh.material.opacity = 0.88;
     if (sl.mesh.children[0]) {
-      ((sl.mesh.children[0] as THREE.Mesh).material as THREE.MeshBasicMaterial).opacity = 0.84;
+      const innerMat = (sl.mesh.children[0] as THREE.Mesh).material as THREE.MeshBasicMaterial;
+      innerMat.color.setHex(innerHex ?? colorHex);
+      innerMat.opacity = 0.92;
     }
     sl.mesh.visible = true;
     sl.life = duration;
     sl.maxLife = duration;
     sl.spinSpeed = spinSpeed;
-    sl.growSpeed = scale * 0.85;
+    sl.growSpeed = scale * 0.92;
   }
 
   public spawnFunnel(
@@ -4010,7 +4230,7 @@ export class VFXManager {
     fn.mesh.position.set(x, y, z);
     fn.mesh.scale.set(startScaleX, scaleY, startScaleX);
     fn.mesh.material.color.setHex(colorHex);
-    fn.mesh.material.opacity = 0.74;
+    fn.mesh.material.opacity = 0.86;
     fn.mesh.visible = true;
     fn.life = duration;
     fn.maxLife = duration;
@@ -4043,13 +4263,14 @@ export class VFXManager {
     _tmpV1.set(x1, y1, z1);
     _tmpV2.set(x2, y2, z2);
     tr.mesh.lookAt(_tmpV2);
-    tr.mesh.scale.set(thickness, thickness, len);
+    const crispThick = thickness * 0.88;
+    tr.mesh.scale.set(crispThick, crispThick, len);
     tr.mesh.material.color.setHex(colorHex);
-    tr.mesh.material.opacity = 0.80;
+    tr.mesh.material.opacity = 0.88;
     tr.mesh.visible = true;
     tr.life = duration;
     tr.maxLife = duration;
-    tr.startScaleX = thickness;
+    tr.startScaleX = crispThick;
   }
 
   public spawnPillar(x: number, y: number, z: number, colorHex: number, scale = 1.0, duration = 0.45): void {
@@ -4059,25 +4280,34 @@ export class VFXManager {
     pl.mesh.position.set(x, y, z);
     pl.mesh.scale.set(clampedScale, 1.0, clampedScale);
     pl.mesh.material.color.setHex(colorHex);
-    pl.mesh.material.opacity = 0.58;
+    pl.mesh.material.opacity = 0.86;
     pl.mesh.visible = true;
     pl.life = duration;
     pl.maxLife = duration;
     pl.baseScale = clampedScale;
   }
 
-  public spawnBeam(x: number, y: number, z: number, dirX: number, dirZ: number, colorHex: number): void {
+  public spawnBeam(
+    x: number,
+    y: number,
+    z: number,
+    dirX: number,
+    dirZ: number,
+    colorHex: number,
+    secondaryHex = 0x06b6d4,
+    coreHex = 0xfef9c3
+  ): void {
     const b = this.beams[this.beamCursor % this.beams.length];
     this.beamCursor++;
     b.mesh.position.set(x, y, z);
     b.mesh.rotation.set(0, Math.atan2(dirX, dirZ), 0);
-    b.mesh.material.color.setHex(0xfef9c3);
-    b.mesh.material.opacity = 0.78;
+    b.mesh.material.color.setHex(coreHex);
+    b.mesh.material.opacity = 0.90;
     b.coilA.material.color.setHex(colorHex);
-    b.coilB.material.color.setHex(0x06b6d4);
-    b.coilA.material.opacity = 0.74;
-    b.coilB.material.opacity = 0.72;
-    b.mesh.scale.set(1.05, 1.05, 1.0);
+    b.coilB.material.color.setHex(secondaryHex);
+    b.coilA.material.opacity = 0.86;
+    b.coilB.material.opacity = 0.86;
+    b.mesh.scale.set(1.0, 1.0, 1.0);
     b.mesh.visible = true;
     b.life = 0.58;
     b.maxLife = 0.58;
@@ -4092,7 +4322,7 @@ export class VFXManager {
     vy = 0,
     vz = 0,
     duration = 0.28,
-    opacity = 0.58
+    opacity = 0.84
   ): void {
     const g = this.ghosts[this.ghostCursor % this.ghosts.length];
     this.ghostCursor++;
@@ -4122,7 +4352,7 @@ export class VFXManager {
     duration = 0.32
   ): void {
     const scaled = Math.max(1, Math.round(count * this.qualityScale));
-    const clampedCount = this.isMobileDevice ? Math.min(scaled, 4) : Math.min(scaled, 8);
+    const clampedCount = this.isMobileDevice ? Math.min(scaled, 4) : Math.min(scaled, 7);
     for (let i = 0; i < clampedCount; i++) {
       const sp = this.sparks[this.sparkCursor % this.sparks.length];
       this.sparkCursor++;
@@ -4136,9 +4366,9 @@ export class VFXManager {
       sp.mesh.position.set(x, y, z);
       _tmpV1.set(sp.vx, sp.vy, sp.vz).normalize();
       sp.mesh.quaternion.setFromUnitVectors(_upVec, _tmpV1);
-      sp.mesh.scale.setScalar(0.85 + Math.random() * 0.45);
+      sp.mesh.scale.setScalar(0.8 + Math.random() * 0.4);
       sp.mesh.material.color.setHex(colorHex);
-      sp.mesh.material.opacity = 0.84;
+      sp.mesh.material.opacity = 0.92;
       sp.mesh.visible = true;
       sp.life = duration;
       sp.maxLife = duration;
@@ -4157,11 +4387,11 @@ export class VFXManager {
     startScale = 0.55,
     endScale = 1.65,
     duration = 0.55,
-    opacity = 0.68
+    opacity = 0.84
   ): void {
     const scaled = Math.max(1, Math.round(count * this.qualityScale));
-    const clampedCount = this.isMobileDevice ? Math.min(scaled, 3) : Math.min(scaled, 5);
-    const cappedOp = Math.min(0.86, Math.max(0.28, opacity));
+    const clampedCount = this.isMobileDevice ? Math.min(scaled, 3) : Math.min(scaled, 4);
+    const cappedOp = Math.min(0.92, Math.max(0.80, opacity));
     for (let i = 0; i < clampedCount; i++) {
       const pf = this.puffs[this.puffCursor % this.puffs.length];
       this.puffCursor++;
@@ -4172,16 +4402,113 @@ export class VFXManager {
       pf.vz = Math.sin(ang) * spd;
       pf.rotSpeed = (Math.random() - 0.5) * 2.4;
       pf.sprite.position.set(x + (Math.random() - 0.5) * 0.5, y + Math.random() * 0.35, z + (Math.random() - 0.5) * 0.5);
-      pf.sprite.scale.setScalar(startScale * 1.45);
+      pf.sprite.scale.setScalar(startScale * 1.32);
       pf.sprite.material.color.setHex(colorHex);
       pf.sprite.material.rotation = Math.random() * Math.PI * 2;
       pf.sprite.material.opacity = cappedOp;
       pf.sprite.visible = true;
       pf.life = duration;
       pf.maxLife = duration;
-      pf.startScale = startScale * 1.45;
-      pf.endScale = endScale * 1.45;
+      pf.startScale = startScale * 1.32;
+      pf.endScale = endScale * 1.3;
       pf.baseOpacity = cappedOp;
+    }
+  }
+
+  public spawnEmoteStartVfx(
+    x: number,
+    y: number,
+    z: number,
+    emoteId: EmoteId,
+    dirX = 0,
+    dirZ = 1
+  ): void {
+    const spec = EMOTE_BY_ID[emoteId];
+    if (!spec) return;
+
+    const slot = this.emoteCalloutPool[this.emoteCalloutCursor % this.emoteCalloutPool.length];
+    this.emoteCalloutCursor++;
+    const tex = this.emoteCalloutTextures[emoteId] ?? null;
+    if (tex) {
+      slot.sprite.material.map = tex;
+      slot.sprite.material.needsUpdate = true;
+    }
+    slot.startY = y + 2.85;
+    slot.sprite.position.set(x, slot.startY, z);
+    slot.sprite.scale.set(2.2, 0.72, 1);
+    slot.sprite.material.opacity = 1.0;
+    slot.sprite.visible = true;
+    slot.life = 1.35;
+    slot.maxLife = 1.35;
+
+    const yaw = Math.atan2(dirX, dirZ);
+    if (emoteId === 'bring_it_on') {
+      this.spawnShockwave(x, Math.max(0.08, y - 0.85), z, 0xf97316, 4.2, 0.42);
+      this.spawnCoreFlash(x, y + 0.15, z, 0xfef08a, 1.35, 0.16);
+      this.spawnSparks(x, y + 0.2, z, 0xf97316, 10, 1.1, -2, 0.36);
+    } else if (emoteId === 'double_bicep') {
+      this.spawnCoreFlash(x, y + 0.45, z, 0xfef9c3, 1.85, 0.14);
+      this.spawnSparks(x, y + 0.5, z, 0xfde047, 12, 1.25, 2, 0.42);
+      this.spawnShockwave(x, Math.max(0.08, y - 0.8), z, 0xfef08a, 3.4, 0.35);
+    } else if (emoteId === 'throat_slash') {
+      this.spawnCoreFlash(x + dirX * 0.28, y + 0.65, z + dirZ * 0.28, 0xfef9c3, 1.15, 0.12);
+      this.spawnSlash(x + dirX * 0.35, y + 0.45, z + dirZ * 0.35, yaw, 0xe11d48, 1.15, Math.PI * 0.1, 18, 0.5, 0.22);
+    } else if (emoteId === 'boss_hover') {
+      this.spawnShockwave(x, Math.max(0.06, y - 0.9), z, 0x38bdf8, 4.0, 0.52);
+      this.spawnCoreFlash(x, y + 0.65, z, 0x38bdf8, 1.15, 0.16);
+    } else if (emoteId === 'take_the_l' || emoteId === 'cossack_kick') {
+      const accentNum = parseInt(spec.accentHex.slice(1), 16) || 0xffffff;
+      this.spawnSparks(x, y + 0.2, z, accentNum, 8, 1.0, 4, 0.32);
+    } else {
+      const accentNum = parseInt(spec.accentHex.slice(1), 16) || 0xffffff;
+      this.spawnPuffs(x, y + 0.25, z, accentNum, 3, 0.7, 1.0, 0.4, 0.95, 0.42, 0.45);
+    }
+  }
+
+  public emitEmoteLoopParticles(
+    x: number,
+    y: number,
+    z: number,
+    emoteId: EmoteId,
+    dirX = 0,
+    dirZ = 1
+  ): void {
+    const sideX = dirZ;
+    const sideZ = -dirX;
+    switch (emoteId) {
+      case 'crybaby':
+        this.spawnPuffs(x + sideX * 0.38, y + 1.52, z + sideZ * 0.38, 0x38bdf8, 1, 0.55, 0.6, 0.24, 0.45, 0.42, 0.72);
+        this.spawnPuffs(x - sideX * 0.38, y + 1.52, z - sideZ * 0.38, 0x60a5fa, 1, 0.55, 0.6, 0.24, 0.45, 0.42, 0.72);
+        break;
+      case 'yawn_stretch':
+        this.spawnPuffs(x + dirX * 0.25, y + 1.72, z + dirZ * 0.25, 0xe0e7ff, 1, 0.3, 1.25, 0.22, 0.52, 0.65, 0.58);
+        break;
+      case 'sweep_trash':
+        this.spawnPuffs(x + dirX * 0.55, y + 0.14, z + dirZ * 0.55, 0xa8a29e, 2, 0.95, 0.65, 0.32, 0.85, 0.48, 0.52);
+        break;
+      case 'throat_slash':
+        this.spawnSparks(x + dirX * 0.28, y + 1.62, z + dirZ * 0.28, 0xfda4af, 2, 0.55, 0, 0.22);
+        break;
+      case 'sip_tea':
+        this.spawnPuffs(x + dirX * 0.32, y + 1.48, z + dirZ * 0.32, 0xfef3c7, 1, 0.22, 1.35, 0.18, 0.48, 0.68, 0.48);
+        break;
+      case 'double_bicep':
+        this.spawnSparks(x, y + 1.35, z, 0xfef08a, 3, 0.75, 1, 0.28);
+        break;
+      case 'boss_hover':
+        this.spawnShockwave(x, Math.max(0.05, y + 0.08), z, 0x38bdf8, 3.2, 0.45);
+        break;
+      case 'bring_it_on':
+        this.spawnPuffs(x, y + 0.55, z, 0xf97316, 1, 0.65, 1.5, 0.38, 0.95, 0.38, 0.42);
+        break;
+      case 'cossack_kick':
+      case 'take_the_l': {
+        const accentNum = parseInt(EMOTE_BY_ID[emoteId].accentHex.slice(1), 16) || 0xffffff;
+        this.spawnSparks(x, y + 0.25, z, accentNum, 2, 0.65, 5, 0.26);
+        break;
+      }
+      default:
+        break;
     }
   }
 
@@ -4200,7 +4527,7 @@ export class VFXManager {
       const sc = lengthScale * (0.95 + Math.random() * 0.35);
       cr.mesh.scale.set(sc, 1, sc);
       cr.mesh.material.color.setHex(colorHex);
-      cr.mesh.material.opacity = 0.68;
+      cr.mesh.material.opacity = 0.86;
       cr.mesh.visible = true;
       cr.life = duration;
       cr.maxLife = duration;
@@ -4254,26 +4581,29 @@ export class VFXManager {
     sc.group.visible = true;
   }
 
-  private spawnMarkGlyph(x: number, y: number, z: number): void {
+  private spawnMarkGlyph(x: number, y: number, z: number, colorHex = 0xc084fc): void {
     const mg = this.markGlyphs[this.glyphCursor % this.markGlyphs.length];
     this.glyphCursor++;
     mg.group.position.set(x, y + 0.95, z);
     mg.group.scale.setScalar(0.5);
     mg.life = 0.85;
     mg.maxLife = 0.85;
+    mg.group.children.forEach((c) => {
+      ((c as THREE.Mesh).material as THREE.MeshBasicMaterial).color.setHex(colorHex);
+    });
     mg.group.visible = true;
   }
 
-  public spawnRubbleBurst(x: number, groundY: number, z: number, radius = 3.0, colorHex = 0x94a3b8): void {
-    this.spawnCoreFlash(x, groundY + 1.2, z, 0xfef08a, 2.0, 0.16);
+  public spawnRubbleBurst(x: number, groundY: number, z: number, radius = 3.0, colorHex = 0x94a3b8, secondaryHex = 0xea580c, coreHex = 0xfef08a): void {
+    this.spawnCoreFlash(x, groundY + 1.2, z, coreHex, 1.8, 0.16);
     this.spawnShockwave(x, groundY + 0.08, z, colorHex, Math.max(4.5, radius * 2.2), 0.48);
-    this.spawnShockwave(x, groundY + 0.14, z, 0xea580c, Math.max(3.2, radius * 1.5), 0.36);
+    this.spawnShockwave(x, groundY + 0.14, z, secondaryHex, Math.max(3.2, radius * 1.5), 0.36);
     this.spawnDarkSpiderCracks(x, groundY, z, colorHex, 2, Math.max(1.2, radius * 0.65), 1.45);
-    this.spawnPuffs(x, groundY + 0.65, z, 0x1c1917, 6, 2.0, 2.8, 0.7, 2.6, 0.72, 0.76);
-    this.spawnSparks(x, groundY + 1.1, z, colorHex, 16, 1.45, 16, 0.45);
+    this.spawnPuffs(x, groundY + 0.65, z, 0x1c1917, 5, 1.8, 2.5, 0.65, 2.2, 0.65, 0.84);
+    this.spawnSparks(x, groundY + 1.1, z, colorHex, 14, 1.45, 16, 0.42);
   }
 
-  public spawnSpellSigil(x: number, groundY: number, z: number, colorHex: number, scale = 2.6, duration = 0.55): void {
+  public spawnSpellSigil(x: number, groundY: number, z: number, colorHex: number, scale = 2.6, duration = 0.55, innerHex = 0xfef9c3): void {
     const sg = this.spellSigils[this.sigilCursor % this.spellSigils.length];
     this.sigilCursor++;
     sg.group.position.set(x, groundY + 0.28, z);
@@ -4283,8 +4613,8 @@ export class VFXManager {
     sg.maxLife = duration;
     sg.group.children.forEach((c, idx) => {
       const mat = (c as THREE.Mesh).material as THREE.MeshBasicMaterial;
-      mat.color.setHex(idx === 0 ? colorHex : 0xfef9c3);
-      mat.opacity = 0.76;
+      mat.color.setHex(idx === 0 ? colorHex : innerHex);
+      mat.opacity = 0.88;
     });
     sg.group.visible = true;
   }
@@ -4299,9 +4629,9 @@ export class VFXManager {
     this.tetherCursor++;
     th.mesh.position.set((x1 + x2) * 0.5, (y1 + y2) * 0.5, (z1 + z2) * 0.5);
     th.mesh.lookAt(x2, y2, z2);
-    th.mesh.scale.set(1.2, 1.2, len);
+    th.mesh.scale.set(1.0, 1.0, len);
     th.mesh.material.color.setHex(colorHex);
-    th.mesh.material.opacity = 0.78;
+    th.mesh.material.opacity = 0.88;
     th.mesh.visible = true;
     th.life = duration;
     th.maxLife = duration;
@@ -4324,16 +4654,16 @@ export class VFXManager {
     this.crescentCursor++;
     cr.group.position.set(x, Math.max(0.45, y), z);
     cr.group.rotation.set(tiltX, yaw, rollZ);
-    cr.group.scale.setScalar(scale);
+    cr.group.scale.setScalar(scale * 0.94);
     cr.outer.material.color.setHex(outerHex);
-    cr.outer.material.opacity = 0.76;
+    cr.outer.material.opacity = 0.86;
     cr.inner.material.color.setHex(innerHex);
-    cr.inner.material.opacity = 0.84;
+    cr.inner.material.opacity = 0.92;
     cr.group.visible = true;
     cr.life = duration;
     cr.maxLife = duration;
     cr.spinSpeed = spinSpeed;
-    cr.growSpeed = scale * 0.72;
+    cr.growSpeed = scale * 0.76;
   }
 
   public spawnShockTorus(
@@ -4351,7 +4681,7 @@ export class VFXManager {
     st.mesh.rotation.set(0, Math.random() * Math.PI, 0);
     st.mesh.scale.set(startScale, startScale, 1);
     st.mesh.material.color.setHex(colorHex);
-    st.mesh.material.opacity = 0.78;
+    st.mesh.material.opacity = 0.88;
     st.mesh.visible = true;
     st.age = 0.001;
     st.maxAge = duration;
@@ -4378,7 +4708,7 @@ export class VFXManager {
     sc.maxLife = duration;
     for (let i = 0; i < sc.spikes.length; i++) {
       sc.spikes[i].material.color.setHex(i % 2 === 0 ? primaryHex : secondaryHex);
-      sc.spikes[i].material.opacity = 0.78;
+      sc.spikes[i].material.opacity = 0.88;
     }
     sc.group.visible = true;
   }
@@ -4406,7 +4736,7 @@ export class VFXManager {
       const sc = lengthScale * (1.05 + Math.random() * 0.25);
       dc.mesh.scale.set(sc, 1, sc);
       dc.mesh.material.color.setHex(i % 2 === 0 ? 0x09090b : 0x1c1917);
-      dc.mesh.material.opacity = 0.86;
+      dc.mesh.material.opacity = 0.90;
       dc.mesh.visible = true;
       dc.life = duration;
       dc.maxLife = duration;
@@ -4471,7 +4801,7 @@ export class VFXManager {
       vt.leftSlab.material.opacity = 0.92;
       vt.rightSlab.material.opacity = 0.92;
       vt.glowStrip.material.color.setHex(colorHex);
-      vt.glowStrip.material.opacity = 0.34;
+      vt.glowStrip.material.opacity = 0.84;
       vt.life = 1.05;
       vt.maxLife = 1.05;
       vt.group.visible = true;
@@ -4488,15 +4818,16 @@ export class VFXManager {
     radius = 3.6,
     primaryHex = 0xfef08a,
     secondaryHex = 0x06b6d4,
-    withCrown = false
+    withCrown = false,
+    coreHex = 0xfef9c3
   ): void {
     this.spawnPointLightFlash(x, groundY + 1.1, z, primaryHex, 7.8, 0.28, 13);
-    this.spawnCoreFlash(x, groundY + 0.85, z, 0xfef9c3, 2.0, 0.16);
+    this.spawnCoreFlash(x, groundY + 0.85, z, coreHex, 2.0, 0.16);
     this.spawnShockTorus(x, groundY + 0.38, z, primaryHex, 0.5, Math.max(3.6, radius * 1.15), 0.42);
     this.spawnShockwave(x, groundY + 0.04, z, secondaryHex, Math.max(4.2, radius * 1.35), 0.48);
     this.spawnDarkSpiderCracks(x, groundY, z, primaryHex, 2, Math.max(1.1, radius * 0.42), 1.35);
-    this.spawnCraterSlabs(x, groundY, z, radius, 11, 0.44);
-    this.spawnSparks(x, groundY + 0.9, z, primaryHex, 14, 1.45, 11, 0.38);
+    this.spawnCraterSlabs(x, groundY, z, radius, 10, 0.44);
+    this.spawnSparks(x, groundY + 0.9, z, primaryHex, 12, 1.45, 11, 0.38);
     if (withCrown) {
       this.spawnSpikeCrown(x, groundY, z, primaryHex, secondaryHex, Math.max(0.95, radius * 0.32), 0.48);
     }
@@ -4516,35 +4847,25 @@ export class VFXManager {
     if (dist < 0.35) return;
 
     const fId = ev.fighterId;
-    const bridgeColor =
-      fId === 'marjohn'
-        ? 0x2dd4bf
-        : fId === 'prime'
-        ? 0xea580c
-        : fId === 'damen'
-        ? ev.skinId === 'ascended'
-          ? 0x18181b
-          : 0xf59e0b
-        : fId === 'khen'
-        ? 0xa855f7
-        : 0x06b6d4;
+    const pal = resolveEventSkinPalette(fId, ev.skinId, ev.colorHex);
+    const bridgeColor = pal.trailHex;
 
-    // Continuous streaking bridge trail connecting origin -> destination
-    this.spawnTracer(ox, oy, oz, dx, dy, dz, bridgeColor, 1.8, 0.32);
-    const steps = Math.min(7, Math.max(3, Math.ceil(dist * 1.2)));
+    // Continuous crisp streaking bridge trail connecting origin -> destination
+    this.spawnTracer(ox, oy, oz, dx, dy, dz, bridgeColor, 1.45, 0.28);
+    const steps = Math.min(6, Math.max(3, Math.ceil(dist * 1.1)));
     for (let i = 0; i <= steps; i++) {
       const t = i / steps;
       const mx = THREE.MathUtils.lerp(ox, dx, t);
       const my = THREE.MathUtils.lerp(oy, dy, t);
       const mz = THREE.MathUtils.lerp(oz, dz, t);
       if (fId === 'prime') {
-        this.spawnCracks(mx, destGround, mz, 0xea580c, 1, 0.65, 0.7);
-        this.spawnSparks(mx, my, mz, 0xfbbf24, 2, 0.7, 8, 0.35);
+        this.spawnCracks(mx, destGround, mz, pal.primaryHex, 1, 0.65, 0.7);
+        this.spawnSparks(mx, my, mz, pal.coreHex, 2, 0.7, 8, 0.35);
       } else if (fId === 'khen') {
-        this.spawnSparks(mx, my, mz, 0xa855f7, 3, 0.8, 4, 0.3);
-        if (i % 2 === 0) this.spawnShockwave(mx, my - 0.6, mz, 0x7e22ce, 1.6, 0.28, Math.PI * 0.5);
+        this.spawnSparks(mx, my, mz, pal.primaryHex, 2, 0.8, 4, 0.3);
+        if (i % 2 === 0) this.spawnShockwave(mx, my - 0.6, mz, pal.secondaryHex, 1.5, 0.26, Math.PI * 0.5);
       } else {
-        this.spawnPuffs(mx, my, mz, 0x1c1917, 1, 0.4, 1.2, 0.35, 0.9, 0.38, 0.48);
+        this.spawnPuffs(mx, my, mz, pal.smokeHex, 1, 0.4, 1.2, 0.32, 0.85, 0.36, 0.42);
         this.spawnSparks(mx, my, mz, bridgeColor, 2, 0.65, 6, 0.28);
       }
     }
@@ -4560,6 +4881,13 @@ export class VFXManager {
     const rightZ = fx;
     const fId = ev.fighterId;
     const slot = ev.abilitySlot ?? 0;
+    const pal = resolveEventSkinPalette(fId, ev.skinId, ev.colorHex);
+    const mainHex = pal.primaryHex;
+    const secHex = pal.secondaryHex;
+    const coreHex = pal.coreHex;
+    const trailHex = pal.trailHex;
+    const smokeHex = pal.smokeHex;
+    const brightHex = pal.isDarkCore ? coreHex : mainHex;
 
     if (ev.isComboLink) {
       this.spawnComboLinkBridge(ev, mapId);
@@ -4568,20 +4896,20 @@ export class VFXManager {
     // GUARD CASTS
     if (slot === 1) {
       if (fId === 'marjohn') {
-        this.spawnCoreFlash(ev.x, wy, ev.z, 0x5eead4, 1.1, 0.14);
-        this.spawnShockwave(ev.x, wy - 0.4, ev.z, 0x2dd4bf, 2.2, 0.32);
+        this.spawnCoreFlash(ev.x, wy, ev.z, coreHex, 1.1, 0.14);
+        this.spawnShockwave(ev.x, wy - 0.4, ev.z, mainHex, 2.2, 0.32);
       } else if (fId === 'prime') {
-        this.spawnCoreFlash(ev.x, wy, ev.z, 0xdc2626, 1.15, 0.12);
+        this.spawnCoreFlash(ev.x, wy, ev.z, secHex, 1.15, 0.12);
       } else if (fId === 'khen') {
-        this.spawnSlash(ev.x + fx * 0.45, wy, ev.z + fz * 0.45, yaw, 0x7e22ce, 0.85, Math.PI * 0.12, 0, 0.78, 0.26);
-        this.spawnSlash(ev.x + fx * 0.45, wy, ev.z + fz * 0.45, yaw, 0xddd6fe, 0.85, Math.PI * 0.12, 0, -0.78, 0.26);
+        this.spawnSlash(ev.x + fx * 0.45, wy, ev.z + fz * 0.45, yaw, secHex, 0.88, Math.PI * 0.12, 0, 0.78, 0.26, coreHex);
+        this.spawnSlash(ev.x + fx * 0.45, wy, ev.z + fz * 0.45, yaw, mainHex, 0.88, Math.PI * 0.12, 0, -0.78, 0.26, coreHex);
       } else if (fId === 'jm') {
-        this.spawnCoreFlash(ev.x, wy, ev.z, 0xfef9c3, 1.2, 0.14);
-        this.spawnShockwave(ev.x, groundY + 0.04, ev.z, 0x06b6d4, 2.6, 0.32);
-        this.spawnShockwave(ev.x, groundY + 0.08, ev.z, 0xfacc15, 2.0, 0.28);
-        this.spawnCrescentRibbon(ev.x, wy + 0.1, ev.z, yaw, 0.15, 0x06b6d4, 0xfef9c3, 1.25, 22, 0.26, Math.PI * 0.48);
+        this.spawnCoreFlash(ev.x, wy, ev.z, coreHex, 1.2, 0.14);
+        this.spawnShockwave(ev.x, groundY + 0.04, ev.z, secHex, 2.5, 0.32);
+        this.spawnShockwave(ev.x, groundY + 0.08, ev.z, mainHex, 1.9, 0.28);
+        this.spawnCrescentRibbon(ev.x, wy + 0.1, ev.z, yaw, 0.15, secHex, coreHex, 1.25, 22, 0.26, Math.PI * 0.48);
       } else {
-        this.spawnCoreFlash(ev.x, wy, ev.z, ev.colorHex, 1.05, 0.12);
+        this.spawnCoreFlash(ev.x, wy, ev.z, coreHex, 1.05, 0.12);
       }
       return;
     }
@@ -4593,73 +4921,72 @@ export class VFXManager {
       const hitZ = ev.z + fz * 1.15;
 
       if (fId === 'marjohn') {
-        this.spawnCoreFlash(ev.x + fx * 0.75, wy, ev.z + fz * 0.75, 0x5eead4, 1.25, 0.14);
-        this.spawnFunnel(ev.x + fx * 0.7, wy - 0.65, ev.z + fz * 0.7, 0x2dd4bf, 0.45, 0.85, 0.9, 0.28, 22);
-        this.spawnSparks(hitX, wy, hitZ, 0x5eead4, 7, 1.0, 4, 0.28);
-        this.spawnPuffs(hitX, wy - 0.2, hitZ, 0xcbd5e1, 3, 0.8, 1.2, 0.3, 1.0, 0.36, 0.46);
+        this.spawnCoreFlash(ev.x + fx * 0.75, wy, ev.z + fz * 0.75, coreHex, 1.25, 0.14);
+        this.spawnFunnel(ev.x + fx * 0.7, wy - 0.65, ev.z + fz * 0.7, mainHex, 0.45, 0.85, 0.9, 0.28, 22);
+        this.spawnSparks(hitX, wy, hitZ, trailHex, 6, 1.0, 4, 0.28);
+        this.spawnPuffs(hitX, wy - 0.2, hitZ, smokeHex, 2, 0.8, 1.2, 0.28, 0.95, 0.34, 0.40);
       } else if (fId === 'prime') {
-        const fiery = step === 4 ? 0xfbbf24 : 0xea580c;
-        this.spawnCoreFlash(ev.x + fx * 0.7, wy, ev.z + fz * 0.7, fiery, step === 4 ? 2.1 : 1.2, 0.14);
-        this.spawnGhost(ev.x + fx * 0.4, groundY + ev.y - 0.9, ev.z + fz * 0.4, 0xdc2626, fx * 2, 0, fz * 2, 0.24, 0.34);
-        this.spawnSparks(hitX, wy, hitZ, 0xea580c, step === 4 ? 16 : 7, 1.2, 10, 0.34);
+        const fiery = step === 4 ? coreHex : mainHex;
+        this.spawnCoreFlash(ev.x + fx * 0.7, wy, ev.z + fz * 0.7, fiery, step === 4 ? 2.0 : 1.2, 0.14);
+        this.spawnGhost(ev.x + fx * 0.4, groundY + ev.y - 0.9, ev.z + fz * 0.4, secHex, fx * 2, 0, fz * 2, 0.24, 0.32);
+        this.spawnSparks(hitX, wy, hitZ, mainHex, step === 4 ? 14 : 6, 1.2, 10, 0.34);
         if (step >= 3) {
-          this.spawnDarkSpiderCracks(hitX, groundY, hitZ, 0xea580c, step === 4 ? 2 : 1, step === 4 ? 1.4 : 0.7, 0.85);
+          this.spawnDarkSpiderCracks(hitX, groundY, hitZ, mainHex, step === 4 ? 2 : 1, step === 4 ? 1.4 : 0.7, 0.85);
         }
         if (step === 4) {
-          this.spawnShockwave(ev.x, groundY, ev.z, 0xdc2626, 4.4, 0.38);
-          this.spawnPuffs(hitX, groundY + 0.35, hitZ, 0x1c1917, 6, 1.4, 2.4, 0.5, 1.9, 0.65, 0.72);
-          this.spawnPointLightFlash(ev.x, groundY + 1.0, ev.z, 0xea580c, 6.5, 0.24, 12);
+          this.spawnShockwave(ev.x, groundY, ev.z, secHex, 4.4, 0.38);
+          this.spawnPuffs(hitX, groundY + 0.35, hitZ, smokeHex, 4, 1.4, 2.2, 0.45, 1.75, 0.58, 0.56);
+          this.spawnPointLightFlash(ev.x, groundY + 1.0, ev.z, mainHex, 6.5, 0.24, 12);
         }
       } else if (fId === 'damen') {
-        const isAsc = ev.skinId === 'ascended';
         const barrelX = ev.x + fx * 0.85;
         const barrelZ = ev.z + fz * 0.85;
         const endX = ev.x + fx * 10.0;
         const endZ = ev.z + fz * 10.0;
-        this.spawnCoreFlash(barrelX, wy, barrelZ, isAsc ? 0x94a3b8 : 0xfbbf24, 1.15, 0.09);
-        this.spawnTracer(barrelX, wy, barrelZ, endX, wy, endZ, isAsc ? 0x09090b : 0xf59e0b, 0.68, 0.15);
+        this.spawnCoreFlash(barrelX, wy, barrelZ, coreHex, 1.15, 0.09);
+        this.spawnTracer(barrelX, wy, barrelZ, endX, wy, endZ, pal.isDarkCore ? mainHex : trailHex, 0.68, 0.15);
         this.spawnCasings(ev.x + rightX * 0.35, wy, ev.z + rightZ * 0.35, groundY, rightX, rightZ, 1);
-        this.spawnPuffs(barrelX, wy, barrelZ, isAsc ? 0x09090b : 0x475569, 2, 0.6, 1.4, 0.24, 0.85, 0.42, 0.55);
+        this.spawnPuffs(barrelX, wy, barrelZ, smokeHex, 2, 0.6, 1.4, 0.24, 0.85, 0.40, 0.48);
       } else if (fId === 'khen') {
-        this.spawnCoreFlash(ev.x + fx * 0.7, wy, ev.z + fz * 0.7, step === 4 ? 0xddd6fe : 0xa855f7, step === 4 ? 1.8 : 1.1, 0.12);
-        this.spawnSlash(hitX, wy, hitZ, yaw + 0.35, 0xa855f7, step === 4 ? 2.0 : 1.25, Math.PI * 0.28, -22, 0.65);
-        this.spawnSlash(hitX, wy, hitZ, yaw - 0.35, 0x7e22ce, step === 4 ? 1.85 : 1.1, -Math.PI * 0.28, 22, -0.65);
-        this.spawnGhost(ev.x, groundY + ev.y - 0.9, ev.z, 0x581c87, -fx * 1.6, 0, -fz * 1.6, 0.24, 0.36);
+        this.spawnCoreFlash(ev.x + fx * 0.7, wy, ev.z + fz * 0.7, step === 4 ? coreHex : mainHex, step === 4 ? 1.75 : 1.1, 0.12);
+        this.spawnSlash(hitX, wy, hitZ, yaw + 0.35, mainHex, step === 4 ? 2.0 : 1.28, Math.PI * 0.28, -22, 0.65, 0.24, coreHex);
+        this.spawnSlash(hitX, wy, hitZ, yaw - 0.35, secHex, step === 4 ? 1.85 : 1.15, -Math.PI * 0.28, 22, -0.65, 0.24, trailHex);
+        this.spawnGhost(ev.x, groundY + ev.y - 0.9, ev.z, secHex, -fx * 1.6, 0, -fz * 1.6, 0.24, 0.34);
         if (step === 4) {
-          this.spawnTracer(ev.x, wy, ev.z, ev.x + fx * 4.5, wy, ev.z + fz * 4.5, 0xddd6fe, 1.5, 0.24);
-          this.spawnShockwave(hitX, wy - 0.45, hitZ, 0xa855f7, 4.4, 0.34);
-          this.spawnPointLightFlash(hitX, wy, hitZ, 0x7e22ce, 6.0, 0.22, 11);
+          this.spawnTracer(ev.x, wy, ev.z, ev.x + fx * 4.5, wy, ev.z + fz * 4.5, coreHex, 1.4, 0.24);
+          this.spawnShockwave(hitX, wy - 0.45, hitZ, mainHex, 4.4, 0.34);
+          this.spawnPointLightFlash(hitX, wy, hitZ, secHex, 6.0, 0.22, 11);
         }
-        this.spawnPuffs(hitX, wy, hitZ, 0x09090b, step === 4 ? 5 : 2, 0.8, 1.2, 0.38, 1.25, 0.48, 0.72);
+        this.spawnPuffs(hitX, wy, hitZ, smokeHex, step === 4 ? 4 : 2, 0.8, 1.2, 0.34, 1.15, 0.44, 0.56);
       } else {
         const isAirBolt = ev.y > 1.2 && step === 1;
         if (isAirBolt) {
-          this.spawnCoreFlash(ev.x + fx * 0.7, wy, ev.z + fz * 0.7, 0xfef9c3, 1.25, 0.11);
-          this.spawnShockTorus(ev.x + fx * 0.6, wy, ev.z + fz * 0.6, 0x06b6d4, 0.32, 1.35, 0.2);
-          this.spawnSparks(ev.x + fx * 0.7, wy, ev.z + fz * 0.7, 0xfacc15, 6, 0.9, 2, 0.24);
+          this.spawnCoreFlash(ev.x + fx * 0.7, wy, ev.z + fz * 0.7, coreHex, 1.25, 0.11);
+          this.spawnShockTorus(ev.x + fx * 0.6, wy, ev.z + fz * 0.6, secHex, 0.32, 1.35, 0.2);
+          this.spawnSparks(ev.x + fx * 0.7, wy, ev.z + fz * 0.7, mainHex, 6, 0.9, 2, 0.24);
         } else if (step === 4) {
-          this.spawnCoreFlash(ev.x + fx * 0.7, wy, ev.z + fz * 0.7, 0xfef9c3, 2.0, 0.15);
-          this.spawnGhost(ev.x, groundY + ev.y - 0.9, ev.z, 0x06b6d4, fx * 2.4, 0, fz * 2.4, 0.24, 0.38);
-          this.spawnCrescentRibbon(hitX, wy, hitZ, yaw, 0.25, 0x06b6d4, 0xfef9c3, 1.85, 22, 0.28);
-          this.spawnCraterSlam(hitX, groundY, hitZ, 3.6, 0xfacc15, 0x06b6d4, false);
+          this.spawnCoreFlash(ev.x + fx * 0.7, wy, ev.z + fz * 0.7, coreHex, 1.9, 0.15);
+          this.spawnGhost(ev.x, groundY + ev.y - 0.9, ev.z, secHex, fx * 2.4, 0, fz * 2.4, 0.24, 0.36);
+          this.spawnCrescentRibbon(hitX, wy, hitZ, yaw, 0.25, secHex, coreHex, 1.85, 22, 0.28);
+          this.spawnCraterSlam(hitX, groundY, hitZ, 3.6, mainHex, secHex, false, coreHex);
         } else {
           const swingRoll = step === 1 ? 0.55 : step === 2 ? -0.62 : 0.15;
           const swingDir = step === 2 ? -22 : 22;
-          this.spawnCoreFlash(ev.x + fx * 0.7, wy, ev.z + fz * 0.7, 0xfef9c3, 1.25, 0.12);
-          this.spawnShockTorus(ev.x + fx * 0.55, wy, ev.z + fz * 0.55, 0xfacc15, 0.28, 1.4, 0.2);
+          this.spawnCoreFlash(ev.x + fx * 0.7, wy, ev.z + fz * 0.7, coreHex, 1.25, 0.12);
+          this.spawnShockTorus(ev.x + fx * 0.55, wy, ev.z + fz * 0.55, mainHex, 0.28, 1.4, 0.2);
           this.spawnCrescentRibbon(
             ev.x + fx * 0.55,
             wy + 0.05,
             ev.z + fz * 0.55,
             yaw,
             swingRoll,
-            0x06b6d4,
-            0xfef9c3,
+            secHex,
+            coreHex,
             step === 3 ? 1.65 : 1.35,
             swingDir,
             0.25
           );
-          this.spawnSparks(hitX, wy, hitZ, step % 2 === 0 ? 0x06b6d4 : 0xfef08a, 8, 1.1, 6, 0.28);
+          this.spawnSparks(hitX, wy, hitZ, step % 2 === 0 ? secHex : trailHex, 7, 1.1, 6, 0.28);
         }
       }
       return;
@@ -4667,95 +4994,92 @@ export class VFXManager {
 
     // RESTORED CHARACTER SKILL CAST (Slot 2)
     if (slot === 2) {
-      this.spawnSpellSigil(ev.x, groundY, ev.z, ev.colorHex, 2.3, 0.42);
-      this.spawnCoreFlash(ev.x, wy, ev.z, ev.colorHex, 1.45, 0.14);
-      this.spawnSparks(ev.x, wy, ev.z, ev.colorHex, 10, 1.1, 6, 0.32);
+      this.spawnSpellSigil(ev.x, groundY, ev.z, brightHex, 2.3, 0.42, coreHex);
+      this.spawnCoreFlash(ev.x, wy, ev.z, coreHex, 1.45, 0.14);
+      this.spawnSparks(ev.x, wy, ev.z, brightHex, 9, 1.1, 6, 0.32);
       return;
     }
 
     // SKILL WINDUP / CAST (Slot 3)
     if (slot === 3) {
-      this.spawnSpellSigil(ev.x, groundY, ev.z, ev.colorHex, 2.7, 0.52);
+      this.spawnSpellSigil(ev.x, groundY, ev.z, brightHex, 2.7, 0.52, coreHex);
       if (fId === 'marjohn') {
-        this.spawnCoreFlash(ev.x, wy, ev.z, 0x5eead4, 1.5, 0.16);
-        this.spawnFunnel(ev.x, groundY + ev.y - 0.95, ev.z, ev.isComboLink ? 0x5eead4 : 0x14b8a6, 0.85, 3.2, 1.65, 0.48, 22);
-        this.spawnVortexDebris(ev.x, groundY + ev.y - 0.9, ev.z, ev.isComboLink ? 5.2 : 4.2, 0x2dd4bf, ev.isComboLink ? 22 : 14);
-        this.spawnPuffs(ev.x, wy - 0.4, ev.z, 0xcbd5e1, 5, 1.6, 1.2, 0.4, 1.4, 0.48, 0.48);
+        this.spawnCoreFlash(ev.x, wy, ev.z, coreHex, 1.5, 0.16);
+        this.spawnFunnel(ev.x, groundY + ev.y - 0.95, ev.z, ev.isComboLink ? trailHex : secHex, 0.85, 3.2, 1.65, 0.48, 22);
+        this.spawnVortexDebris(ev.x, groundY + ev.y - 0.9, ev.z, ev.isComboLink ? 5.2 : 4.2, mainHex, ev.isComboLink ? 18 : 12);
+        this.spawnPuffs(ev.x, wy - 0.4, ev.z, smokeHex, 4, 1.5, 1.2, 0.36, 1.3, 0.44, 0.44);
       } else if (fId === 'prime') {
-        this.spawnCoreFlash(ev.x, wy, ev.z, 0xea580c, 1.5, 0.14);
-        this.spawnTracer(ev.x, wy, ev.z, ev.x + fx * 3.0, wy + 1.8, ev.z + fz * 3.0, 0xdc2626, 1.5, 0.25);
-        this.spawnSparks(ev.x, wy, ev.z, 0xfbbf24, 10, 1.2, 12, 0.35);
-        this.spawnPuffs(ev.x, wy, ev.z, 0x1c1917, 3, 1.0, 1.6, 0.4, 1.3, 0.46, 0.65);
+        this.spawnCoreFlash(ev.x, wy, ev.z, coreHex, 1.5, 0.14);
+        this.spawnTracer(ev.x, wy, ev.z, ev.x + fx * 3.0, wy + 1.8, ev.z + fz * 3.0, secHex, 1.4, 0.25);
+        this.spawnSparks(ev.x, wy, ev.z, trailHex, 9, 1.2, 12, 0.35);
+        this.spawnPuffs(ev.x, wy, ev.z, smokeHex, 3, 1.0, 1.6, 0.36, 1.2, 0.44, 0.56);
       } else if (fId === 'damen') {
-        const isAsc = ev.skinId === 'ascended';
-        this.spawnCoreFlash(ev.x + fx * 0.7, wy, ev.z + fz * 0.7, isAsc ? 0x94a3b8 : 0xf59e0b, 1.25, 0.1);
-        this.spawnPuffs(ev.x + fx * 0.7, wy, ev.z + fz * 0.7, isAsc ? 0x09090b : 0x475569, 2, 0.7, 1.2, 0.26, 0.9, 0.4, 0.5);
+        this.spawnCoreFlash(ev.x + fx * 0.7, wy, ev.z + fz * 0.7, coreHex, 1.25, 0.1);
+        this.spawnPuffs(ev.x + fx * 0.7, wy, ev.z + fz * 0.7, smokeHex, 2, 0.7, 1.2, 0.24, 0.85, 0.38, 0.46);
       } else if (fId === 'khen') {
-        this.spawnCoreFlash(ev.x + fx * 0.6, wy, ev.z + fz * 0.6, 0xa855f7, 1.35, 0.12);
-        this.spawnPuffs(ev.x + fx * 0.6, wy, ev.z + fz * 0.6, 0x09090b, 3, 0.9, 1.0, 0.38, 1.2, 0.45, 0.72);
+        this.spawnCoreFlash(ev.x + fx * 0.6, wy, ev.z + fz * 0.6, mainHex, 1.35, 0.12);
+        this.spawnPuffs(ev.x + fx * 0.6, wy, ev.z + fz * 0.6, smokeHex, 3, 0.9, 1.0, 0.34, 1.1, 0.42, 0.58);
       } else if (fId === 'jm') {
         const bright = ev.counterFlow || ev.isComboLink;
-        this.spawnCoreFlash(ev.x, wy, ev.z, 0xfef9c3, bright ? 1.85 : 1.4, 0.14);
-        this.spawnCrescentRibbon(ev.x + fx * 0.5, wy + 0.3, ev.z + fz * 0.5, yaw, 0.65, 0x06b6d4, 0xfef9c3, 1.7, 22, 0.28);
-        this.spawnTracer(ev.x, wy, ev.z, ev.x + fx * 2.8, wy + 2.2, ev.z + fz * 2.8, 0xfef08a, bright ? 1.8 : 1.3, 0.26);
+        this.spawnCoreFlash(ev.x, wy, ev.z, coreHex, bright ? 1.85 : 1.4, 0.14);
+        this.spawnCrescentRibbon(ev.x + fx * 0.5, wy + 0.3, ev.z + fz * 0.5, yaw, 0.65, secHex, coreHex, 1.7, 22, 0.28);
+        this.spawnTracer(ev.x, wy, ev.z, ev.x + fx * 2.8, wy + 2.2, ev.z + fz * 2.8, trailHex, bright ? 1.65 : 1.25, 0.26);
       }
       return;
     }
 
     // ULTIMATE WINDUP / CAST (Slot 4)
     if (slot === 4) {
-      this.spawnSpellSigil(ev.x, groundY, ev.z, ev.colorHex, 3.8, 0.72);
+      this.spawnSpellSigil(ev.x, groundY, ev.z, brightHex, 3.8, 0.72, coreHex);
       if (fId === 'marjohn') {
         this.spawnStormClouds(ev.x, wy, ev.z);
-        this.spawnCoreFlash(ev.x, wy, ev.z, 0x5eead4, 1.9, 0.2);
-        this.spawnFunnel(ev.x, groundY, ev.z, 0x14b8a6, 0.9, 2.6, 2.8, 0.45, 24);
+        this.spawnCoreFlash(ev.x, wy, ev.z, coreHex, 1.8, 0.2);
+        this.spawnFunnel(ev.x, groundY, ev.z, secHex, 0.9, 2.6, 2.8, 0.45, 24);
       } else if (fId === 'prime') {
-        this.spawnCoreFlash(ev.x, wy, ev.z, 0xdc2626, 2.0, 0.22);
-        this.spawnSparks(ev.x, wy, ev.z, 0xfbbf24, 14, 1.4, 10, 0.42);
-        this.spawnPuffs(ev.x, groundY + 0.4, ev.z, 0x1c1917, 5, 1.6, 2.0, 0.55, 1.9, 0.58, 0.72);
+        this.spawnCoreFlash(ev.x, wy, ev.z, secHex, 1.9, 0.22);
+        this.spawnSparks(ev.x, wy, ev.z, coreHex, 12, 1.4, 10, 0.42);
+        this.spawnPuffs(ev.x, groundY + 0.4, ev.z, smokeHex, 4, 1.5, 1.9, 0.48, 1.75, 0.54, 0.60);
       } else if (fId === 'damen') {
-        const isAsc = ev.skinId === 'ascended';
-        this.spawnCoreFlash(ev.x, wy + 0.5, ev.z, isAsc ? 0xcbd5e1 : 0xfbbf24, 1.8, 0.12);
-        this.spawnShockwave(ev.x, groundY, ev.z, isAsc ? 0x18181b : 0xf59e0b, 3.8, 0.38);
+        this.spawnCoreFlash(ev.x, wy + 0.5, ev.z, coreHex, 1.8, 0.12);
+        this.spawnShockwave(ev.x, groundY, ev.z, pal.isDarkCore ? secHex : mainHex, 3.8, 0.38);
       } else if (fId === 'khen') {
-        this.spawnCoreFlash(ev.x, wy, ev.z, 0xa855f7, 1.8, 0.2);
+        this.spawnCoreFlash(ev.x, wy, ev.z, mainHex, 1.8, 0.2);
         for (let i = 0; i < 6; i++) {
           const ang = (i / 6) * Math.PI * 2;
           const sx = ev.x + Math.cos(ang) * 4.5;
           const sz = ev.z + Math.sin(ang) * 4.5;
-          this.spawnGhost(sx, groundY, sz, i % 2 === 0 ? 0x7e22ce : 0x3b0764, -Math.cos(ang) * 10, 0, -Math.sin(ang) * 10, 0.4, 0.42);
+          this.spawnGhost(sx, groundY, sz, i % 2 === 0 ? secHex : smokeHex, -Math.cos(ang) * 10, 0, -Math.sin(ang) * 10, 0.4, 0.40);
         }
       } else if (fId === 'jm') {
-        this.spawnCoreFlash(ev.x + fx * 0.7, wy, ev.z + fz * 0.7, 0xfef9c3, 2.0, 0.28);
-        this.spawnSparks(ev.x, wy, ev.z, 0xfef08a, 14, 1.2, -4, 0.4);
+        this.spawnCoreFlash(ev.x + fx * 0.7, wy, ev.z + fz * 0.7, coreHex, 1.9, 0.28);
+        this.spawnSparks(ev.x, wy, ev.z, trailHex, 12, 1.2, -4, 0.4);
       }
       return;
     }
 
     // AWAKENING SKILL 4 CAST (Slot 6)
     if (slot === 6) {
-      this.spawnSpellSigil(ev.x, groundY, ev.z, ev.colorHex, 4.4, 0.85);
-      this.spawnPointLightFlash(ev.x, groundY + ev.y + 1.0, ev.z, ev.colorHex, 8.2, 0.32, 16);
-      this.spawnCoreFlash(ev.x, wy, ev.z, 0xfef9c3, 2.2, 0.22);
-      this.spawnShockwave(ev.x, groundY + 0.1, ev.z, ev.colorHex, 7.6, 0.55);
+      this.spawnSpellSigil(ev.x, groundY, ev.z, brightHex, 4.4, 0.85, coreHex);
+      this.spawnPointLightFlash(ev.x, groundY + ev.y + 1.0, ev.z, brightHex, 8.2, 0.32, 16);
+      this.spawnCoreFlash(ev.x, wy, ev.z, coreHex, 2.1, 0.22);
+      this.spawnShockwave(ev.x, groundY + 0.1, ev.z, brightHex, 7.6, 0.55);
       if (fId === 'marjohn') {
         this.spawnStormClouds(ev.x, wy, ev.z);
-        this.spawnFunnel(ev.x, groundY, ev.z, 0x2dd4bf, 1.3, 4.8, 3.6, 0.55, 28);
+        this.spawnFunnel(ev.x, groundY, ev.z, mainHex, 1.3, 4.8, 3.6, 0.55, 28);
       } else if (fId === 'prime') {
-        this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, 0xdc2626, 3, 2.1, 1.15);
-        this.spawnPuffs(ev.x, groundY + 0.5, ev.z, 0x1c1917, 6, 1.8, 2.4, 0.65, 2.2, 0.65, 0.74);
-        this.spawnSparks(ev.x, wy, ev.z, 0xfbbf24, 14, 1.5, 10, 0.45);
+        this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, secHex, 3, 2.1, 1.15);
+        this.spawnPuffs(ev.x, groundY + 0.5, ev.z, smokeHex, 5, 1.8, 2.2, 0.55, 2.0, 0.60, 0.62);
+        this.spawnSparks(ev.x, wy, ev.z, coreHex, 12, 1.5, 10, 0.45);
       } else if (fId === 'damen') {
-        const isAsc = ev.skinId === 'ascended';
         for (let i = -3; i <= 3; i++) {
           const ang = yaw + i * 0.14;
-          this.spawnCoreFlash(ev.x + Math.sin(ang) * 1.4, wy + 0.6, ev.z + Math.cos(ang) * 1.4, isAsc ? 0x94a3b8 : 0xfbbf24, 1.2, 0.11);
+          this.spawnCoreFlash(ev.x + Math.sin(ang) * 1.4, wy + 0.6, ev.z + Math.cos(ang) * 1.4, coreHex, 1.2, 0.11);
         }
-        this.spawnPuffs(ev.x + fx * 1.2, wy + 0.5, ev.z + fz * 1.2, isAsc ? 0x09090b : 0x475569, 4, 1.2, 1.4, 0.35, 1.2, 0.48, 0.58);
+        this.spawnPuffs(ev.x + fx * 1.2, wy + 0.5, ev.z + fz * 1.2, smokeHex, 3, 1.2, 1.4, 0.32, 1.1, 0.45, 0.52);
       } else if (fId === 'khen') {
-        this.spawnPuffs(ev.x, wy, ev.z, 0x09090b, 6, 2.0, 1.8, 0.55, 2.1, 0.62, 0.75);
+        this.spawnPuffs(ev.x, wy, ev.z, smokeHex, 5, 1.9, 1.8, 0.48, 1.9, 0.58, 0.64);
       } else if (fId === 'jm') {
-        this.spawnPillar(ev.x, groundY, ev.z, 0x06b6d4, 1.35, 0.65);
+        this.spawnPillar(ev.x, groundY, ev.z, secHex, 1.35, 0.65);
       }
     }
   }
@@ -4773,58 +5097,64 @@ export class VFXManager {
     // 1. RPS Counter: Strike Beats Grab -> sharp gold "clash spark" burst!
     if (ev.rpsOutcome === 'strike_beats_grab') {
       this.spawnCoreFlash(x, y, z, 0xfef08a, 1.9, 0.15);
-      this.spawnSlash(x, y, z, yaw, 0xf59e0b, 1.5, Math.PI * 0.2, 24, 0.7);
-      this.spawnSlash(x, y, z, yaw, 0xfef9c3, 1.5, Math.PI * 0.2, -24, -0.7);
-      this.spawnSparks(x, y, z, 0xfef08a, 18, 1.5, 10, 0.35);
+      this.spawnSlash(x, y, z, yaw, 0xf59e0b, 1.5, Math.PI * 0.2, 24, 0.7, 0.24, 0xfef9c3);
+      this.spawnSlash(x, y, z, yaw, 0xfef9c3, 1.5, Math.PI * 0.2, -24, -0.7, 0.24, 0xfef9c3);
+      this.spawnSparks(x, y, z, 0xfef08a, 16, 1.5, 10, 0.35);
       return;
     }
+
+    const pal = resolveEventSkinPalette(fighterId, ev.skinId, colorHex);
+    const mainHex = pal.primaryHex;
+    const secHex = pal.secondaryHex;
+    const coreHex = pal.coreHex;
+    const trailHex = pal.trailHex;
+    const smokeHex = pal.smokeHex;
 
     // Khen Predator's Mark glyph + stamina sparkle on backstab/stun!
     if (fighterId === 'khen' && ev.staminaRefund) {
-      this.spawnMarkGlyph(x, y, z);
-      this.spawnSparks(x, y, z, 0xddd6fe, 10, 1.1, -3, 0.38);
+      this.spawnMarkGlyph(x, y, z, coreHex);
+      this.spawnSparks(x, y, z, coreHex, 9, 1.1, -3, 0.38);
     }
 
     if (fighterId === 'marjohn') {
-      this.spawnCoreFlash(x, y, z, 0x5eead4, isHeavy ? 1.65 : 1.05, 0.12);
-      this.spawnSlash(x, y, z, yaw, 0x2dd4bf, isHeavy ? 1.9 : 1.35, Math.PI * 0.48, 16);
-      this.spawnShockwave(x, Math.max(0, y - 0.9), z, 0x5eead4, isHeavy ? 4.8 : 2.6, 0.38);
-      this.spawnSparks(x, y, z, 0x5eead4, isHeavy ? 12 : 7, 1.1, 6, 0.3);
-      this.spawnPuffs(x, y, z, 0xcbd5e1, isHeavy ? 5 : 2, 0.9, 1.3, 0.32, 1.15, 0.38, 0.46);
+      this.spawnCoreFlash(x, y, z, coreHex, isHeavy ? 1.65 : 1.05, 0.12);
+      this.spawnSlash(x, y, z, yaw, mainHex, isHeavy ? 1.9 : 1.35, Math.PI * 0.48, 16, undefined, 0.24, coreHex);
+      this.spawnShockwave(x, Math.max(0, y - 0.9), z, trailHex, isHeavy ? 4.8 : 2.6, 0.38);
+      this.spawnSparks(x, y, z, coreHex, isHeavy ? 11 : 6, 1.1, 6, 0.3);
+      this.spawnPuffs(x, y, z, smokeHex, isHeavy ? 4 : 2, 0.9, 1.3, 0.30, 1.1, 0.36, 0.42);
       return;
     }
     if (fighterId === 'prime') {
-      this.spawnCoreFlash(x, y, z, 0xfbbf24, isHeavy ? 1.85 : 1.2, 0.13);
-      this.spawnShockwave(x, Math.max(0, y - 1.0), z, 0xdc2626, isHeavy ? 5.8 : 3.2, 0.42);
-      this.spawnSparks(x, y, z, 0xea580c, isHeavy ? 16 : 9, 1.4, 14, 0.35);
-      this.spawnPuffs(x, y, z, 0x1c1917, isHeavy ? 5 : 2, 1.0, 2.2, 0.45, 1.6, 0.58, 0.7);
+      this.spawnCoreFlash(x, y, z, coreHex, isHeavy ? 1.85 : 1.2, 0.13);
+      this.spawnShockwave(x, Math.max(0, y - 1.0), z, secHex, isHeavy ? 5.8 : 3.2, 0.42);
+      this.spawnSparks(x, y, z, mainHex, isHeavy ? 14 : 8, 1.4, 14, 0.35);
+      this.spawnPuffs(x, y, z, smokeHex, isHeavy ? 4 : 2, 1.0, 2.0, 0.40, 1.45, 0.52, 0.58);
       if (isHeavy) {
-        this.spawnPillar(x, Math.max(0, y - 1.0), z, 0xdc2626, 1.1, 0.48);
-        this.spawnDarkSpiderCracks(x, Math.max(0, y - 1.1), z, 0xea580c, 2, 1.15, 0.85);
+        this.spawnPillar(x, Math.max(0, y - 1.0), z, secHex, 1.1, 0.48);
+        this.spawnDarkSpiderCracks(x, Math.max(0, y - 1.1), z, mainHex, 2, 1.15, 0.85);
       }
       return;
     }
     if (fighterId === 'damen') {
-      const isAsc = ev.skinId === 'ascended';
-      this.spawnCoreFlash(x, y, z, isAsc ? 0xcbd5e1 : 0xfbbf24, isHeavy ? 1.5 : 0.95, 0.09);
-      this.spawnSlash(x, y, z, yaw, isAsc ? 0x09090b : 0xf59e0b, isHeavy ? 1.5 : 0.9, Math.PI * 0.15, 22);
-      this.spawnSparks(x, y, z, isAsc ? 0x18181b : 0xfacc15, isHeavy ? 14 : 8, 1.35, 12, 0.3);
-      this.spawnPuffs(x, y, z, isAsc ? 0x09090b : 0x475569, isHeavy ? 3 : 2, 0.6, 1.4, 0.24, 0.95, 0.4, 0.54);
+      this.spawnCoreFlash(x, y, z, coreHex, isHeavy ? 1.5 : 0.95, 0.09);
+      this.spawnSlash(x, y, z, yaw, mainHex, isHeavy ? 1.5 : 0.95, Math.PI * 0.15, 22, undefined, 0.22, coreHex);
+      this.spawnSparks(x, y, z, pal.isDarkCore ? secHex : trailHex, isHeavy ? 12 : 7, 1.35, 12, 0.3);
+      this.spawnPuffs(x, y, z, smokeHex, isHeavy ? 3 : 2, 0.6, 1.4, 0.24, 0.92, 0.38, 0.48);
       return;
     }
     if (fighterId === 'khen') {
-      this.spawnCoreFlash(x, y, z, 0xddd6fe, isHeavy ? 1.6 : 1.05, 0.11);
-      this.spawnSlash(x, y, z, yaw + 0.5, 0xa855f7, isHeavy ? 1.75 : 1.25, Math.PI * 0.25, -20);
-      this.spawnSlash(x, y, z, yaw - 0.5, 0x7e22ce, isHeavy ? 1.75 : 1.25, -Math.PI * 0.25, 20);
-      this.spawnSparks(x, y, z, 0xa855f7, isHeavy ? 13 : 8, 1.2, 8, 0.32);
-      this.spawnPuffs(x, y, z, 0x09090b, isHeavy ? 5 : 2, 0.8, 1.4, 0.35, 1.25, 0.48, 0.74);
+      this.spawnCoreFlash(x, y, z, coreHex, isHeavy ? 1.6 : 1.05, 0.11);
+      this.spawnSlash(x, y, z, yaw + 0.5, mainHex, isHeavy ? 1.75 : 1.28, Math.PI * 0.25, -20, undefined, 0.24, coreHex);
+      this.spawnSlash(x, y, z, yaw - 0.5, secHex, isHeavy ? 1.75 : 1.28, -Math.PI * 0.25, 20, undefined, 0.24, trailHex);
+      this.spawnSparks(x, y, z, mainHex, isHeavy ? 12 : 7, 1.2, 8, 0.32);
+      this.spawnPuffs(x, y, z, smokeHex, isHeavy ? 4 : 2, 0.8, 1.3, 0.32, 1.15, 0.44, 0.58);
       return;
     }
     // JM Solar Martial Arts
-    this.spawnCoreFlash(x, y, z, 0xfef9c3, isHeavy ? 1.85 : 1.15, 0.12);
-    this.spawnSlash(x, y, z, yaw, 0x06b6d4, isHeavy ? 1.85 : 1.3, Math.PI * 0.42, 14);
-    this.spawnShockwave(x, Math.max(0, y - 0.9), z, 0xfacc15, isHeavy ? 5.0 : 2.5, 0.38);
-    this.spawnSparks(x, y, z, colorHex, isHeavy ? 14 : 8, 1.2, 6, 0.32);
+    this.spawnCoreFlash(x, y, z, coreHex, isHeavy ? 1.85 : 1.15, 0.12);
+    this.spawnSlash(x, y, z, yaw, secHex, isHeavy ? 1.85 : 1.32, Math.PI * 0.42, 14, undefined, 0.24, coreHex);
+    this.spawnShockwave(x, Math.max(0, y - 0.9), z, mainHex, isHeavy ? 5.0 : 2.5, 0.38);
+    this.spawnSparks(x, y, z, trailHex, isHeavy ? 13 : 7, 1.2, 6, 0.32);
   }
 
   public handleEvent(ev: CombatEvent, mapId: MapId): void {
@@ -4836,10 +5166,18 @@ export class VFXManager {
       return;
     }
 
+    const pal = resolveEventSkinPalette(ev.fighterId, ev.skinId, ev.colorHex);
+    const pMain = pal.primaryHex;
+    const pSec = pal.secondaryHex;
+    const pCore = pal.coreHex;
+    const pTrail = pal.trailHex;
+    const pSmoke = pal.smokeHex;
+    const pBright = pal.isDarkCore ? pCore : pMain;
+
     if (ev.kind === 'hit') {
-      this.spawnFighterSignatureHit(ev.fighterId, ev.x, groundY + ev.y, ev.z, yaw, ev.colorHex, Boolean(ev.isCrit), ev);
+      this.spawnFighterSignatureHit(ev.fighterId, ev.x, groundY + ev.y, ev.z, yaw, pBright, Boolean(ev.isCrit), ev);
       if (ev.isCrit || (ev.damage ?? 0) >= 18) {
-        this.spawnPointLightFlash(ev.x, groundY + ev.y + 0.4, ev.z, ev.colorHex, 6.4, 0.22, 12);
+        this.spawnPointLightFlash(ev.x, groundY + ev.y + 0.4, ev.z, pBright, 6.4, 0.22, 12);
       }
       return;
     }
@@ -4849,8 +5187,8 @@ export class VFXManager {
       if (ev.rpsOutcome === 'weak_to_grab') {
         this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, 0xfef9c3, 2.0, 0.16);
         this.spawnShockwave(ev.x, groundY + ev.y, ev.z, 0xdc2626, 6.0, 0.42, Math.PI * 0.5);
-        this.spawnSlash(ev.x, groundY + ev.y, ev.z, yaw, 0xfef08a, 1.6, Math.PI * 0.12, 20, 0.65);
-        this.spawnSlash(ev.x, groundY + ev.y, ev.z, yaw, 0xdc2626, 1.6, Math.PI * 0.12, -20, -0.65);
+        this.spawnSlash(ev.x, groundY + ev.y, ev.z, yaw, 0xfef08a, 1.6, Math.PI * 0.12, 20, 0.65, 0.24, 0xfef9c3);
+        this.spawnSlash(ev.x, groundY + ev.y, ev.z, yaw, 0xdc2626, 1.6, Math.PI * 0.12, -20, -0.65, 0.24, 0xfef9c3);
       }
       this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, ev.isCrit ? 0xea580c : 0xfacc15, 1.55, 0.14);
       this.spawnShockwave(ev.x, groundY + Math.max(0, ev.y - 0.9), ev.z, ev.isCrit ? 0xdc2626 : 0xfacc15, ev.isCrit ? 5.6 : 3.2, 0.38);
@@ -4869,68 +5207,59 @@ export class VFXManager {
     }
 
     if (ev.kind === 'parry') {
-      const parryColor =
-        ev.fighterId === 'marjohn'
-          ? 0x2dd4bf
-          : ev.fighterId === 'khen'
-          ? 0xa855f7
-          : ev.fighterId === 'prime'
-          ? 0xdc2626
-          : ev.colorHex;
+      const parryColor = ev.fighterId ? pBright : ev.colorHex;
       this.spawnPointLightFlash(ev.x, groundY + ev.y + 0.5, ev.z, parryColor, 7.2, 0.24, 12);
-      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, 0xfef9c3, 1.85, 0.14);
+      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, pCore, 1.85, 0.14);
       this.spawnShockwave(ev.x, groundY + Math.max(0, ev.y - 0.9), ev.z, parryColor, 5.8, 0.42);
-      this.spawnShockwave(ev.x, groundY + ev.y, ev.z, 0xfef9c3, 3.6, 0.3, Math.PI * 0.5);
-      this.spawnSparks(ev.x, groundY + ev.y, ev.z, parryColor, 16, 1.4, 8, 0.36);
+      this.spawnShockwave(ev.x, groundY + ev.y, ev.z, pCore, 3.6, 0.3, Math.PI * 0.5);
+      this.spawnSparks(ev.x, groundY + ev.y, ev.z, parryColor, 14, 1.4, 8, 0.36);
       if (ev.fighterId === 'khen') {
-        this.spawnSlash(ev.x, groundY + ev.y, ev.z, yaw, 0xa855f7, 1.45, Math.PI * 0.15, 0, 0.78);
-        this.spawnSlash(ev.x, groundY + ev.y, ev.z, yaw, 0xddd6fe, 1.45, Math.PI * 0.15, 0, -0.78);
+        this.spawnSlash(ev.x, groundY + ev.y, ev.z, yaw, pMain, 1.45, Math.PI * 0.15, 0, 0.78, 0.24, pCore);
+        this.spawnSlash(ev.x, groundY + ev.y, ev.z, yaw, pSec, 1.45, Math.PI * 0.15, 0, -0.78, 0.24, pCore);
       } else if (ev.fighterId === 'jm' || ev.counterFlow) {
-        this.spawnSpikeCrown(ev.x, groundY, ev.z, 0xfef08a, 0x06b6d4, 1.35, 0.52);
-        this.spawnShockTorus(ev.x, groundY + 0.42, ev.z, 0x06b6d4, 0.6, 5.4, 0.42);
-        this.spawnPillar(ev.x, groundY, ev.z, 0xfacc15, 0.95, 0.5);
-        this.spawnCrescentRibbon(ev.x, groundY + 1.15, ev.z, yaw, 0.2, 0x06b6d4, 0xfef9c3, 1.8, 26, 0.3, Math.PI * 0.46);
-        this.spawnLightningSpline(ev.x, groundY + 0.25, ev.z, ev.x + 1.6, groundY + 4.8, ev.z - 1.2, 0x38bdf8, 0.24, 0.55, 0.22, 0.48);
+        this.spawnSpikeCrown(ev.x, groundY, ev.z, pMain, pSec, 1.35, 0.52);
+        this.spawnShockTorus(ev.x, groundY + 0.42, ev.z, pSec, 0.6, 5.4, 0.42);
+        this.spawnPillar(ev.x, groundY, ev.z, pMain, 0.95, 0.5);
+        this.spawnCrescentRibbon(ev.x, groundY + 1.15, ev.z, yaw, 0.2, pSec, pCore, 1.8, 26, 0.3, Math.PI * 0.46);
+        this.spawnLightningSpline(ev.x, groundY + 0.25, ev.z, ev.x + 1.6, groundY + 4.8, ev.z - 1.2, pTrail, 0.24, 0.55, 0.22, 0.48);
       }
       return;
     }
 
     if (ev.kind === 'evade') {
-      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, 0xfef9c3, 1.35, 0.12);
-      this.spawnShockwave(ev.x, groundY + Math.max(0, ev.y - 0.8), ev.z, ev.colorHex, 4.4, 0.34);
-      this.spawnShockwave(ev.x, groundY + ev.y, ev.z, 0x99f6e4, 2.7, 0.26, Math.PI * 0.5);
-      this.spawnSparks(ev.x, groundY + ev.y, ev.z, ev.colorHex, 14, 1.3, 4, 0.32);
-      this.spawnGhost(ev.x, groundY, ev.z, ev.colorHex, 0, 0.6, 0, 0.28, 0.55);
+      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, pCore, 1.35, 0.12);
+      this.spawnShockwave(ev.x, groundY + Math.max(0, ev.y - 0.8), ev.z, pBright, 4.4, 0.34);
+      this.spawnShockwave(ev.x, groundY + ev.y, ev.z, pTrail, 2.7, 0.26, Math.PI * 0.5);
+      this.spawnSparks(ev.x, groundY + ev.y, ev.z, pBright, 12, 1.3, 4, 0.32);
+      this.spawnGhost(ev.x, groundY, ev.z, pSec, 0, 0.6, 0, 0.28, 0.52);
       return;
     }
 
     if (ev.kind === 'trap') {
-      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, ev.colorHex, 1.15, 0.12);
-      this.spawnShockwave(ev.x, groundY + 0.1, ev.z, ev.colorHex, 3.2, 0.34, -Math.PI * 0.5, true);
-      this.spawnSparks(ev.x, groundY + ev.y, ev.z, ev.colorHex, 10, 0.9, 8, 0.32);
+      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, pCore, 1.15, 0.12);
+      this.spawnShockwave(ev.x, groundY + 0.1, ev.z, pBright, 3.2, 0.34, -Math.PI * 0.5, true);
+      this.spawnSparks(ev.x, groundY + ev.y, ev.z, pTrail, 9, 0.9, 8, 0.32);
       return;
     }
 
     if (ev.kind === 'trapTrigger') {
-      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, 0xfef9c3, 1.9, 0.15);
-      this.spawnShockwave(ev.x, groundY + 0.12, ev.z, ev.colorHex, 6.2, 0.44);
-      this.spawnPillar(ev.x, groundY, ev.z, ev.colorHex, 0.95, 0.42);
-      this.spawnPuffs(ev.x, groundY + 0.4, ev.z, 0x334155, 6, 1.2, 1.6, 0.4, 1.4, 0.48, 0.55);
-      this.spawnSparks(ev.x, groundY + ev.y, ev.z, ev.colorHex, 18, 1.4, 10, 0.38);
+      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, pCore, 1.9, 0.15);
+      this.spawnShockwave(ev.x, groundY + 0.12, ev.z, pBright, 6.2, 0.44);
+      this.spawnPillar(ev.x, groundY, ev.z, pBright, 0.95, 0.42);
+      this.spawnPuffs(ev.x, groundY + 0.4, ev.z, pSmoke, 4, 1.2, 1.6, 0.36, 1.3, 0.44, 0.50);
+      this.spawnSparks(ev.x, groundY + ev.y, ev.z, pTrail, 14, 1.4, 10, 0.38);
       return;
     }
 
     if (ev.kind === 'whiff') {
-      // Whiff Telegraph Visuals
       if (ev.fighterId === 'marjohn' && ev.whiffSlot === 3) {
-        this.spawnShockwave(ev.x, groundY + 0.5, ev.z, 0x94a3b8, 3.6, 0.45, -Math.PI * 0.5, true);
-        this.spawnPuffs(ev.x, groundY + 0.7, ev.z, 0xcbd5e1, 6, 1.4, 0.6, 0.65, 0.15, 0.5, 0.45);
+        this.spawnShockwave(ev.x, groundY + 0.5, ev.z, pTrail, 3.6, 0.45, -Math.PI * 0.5, true);
+        this.spawnPuffs(ev.x, groundY + 0.7, ev.z, pSmoke, 4, 1.4, 0.6, 0.55, 0.18, 0.48, 0.42);
       } else if (ev.fighterId === 'damen' && ev.whiffSlot === 3) {
-        const isAsc = ev.skinId === 'ascended';
-        this.spawnSparks(ev.x, groundY + ev.y, ev.z, isAsc ? 0x18181b : 0xf59e0b, 8, 0.65, 16, 0.28);
-        this.spawnPuffs(ev.x, groundY + ev.y, ev.z, isAsc ? 0x09090b : 0x475569, 4, 0.55, 0.9, 0.35, 0.8, 0.42, 0.44);
+        this.spawnSparks(ev.x, groundY + ev.y, ev.z, pal.isDarkCore ? pSec : pMain, 7, 0.65, 16, 0.28);
+        this.spawnPuffs(ev.x, groundY + ev.y, ev.z, pSmoke, 3, 0.55, 0.9, 0.32, 0.8, 0.40, 0.42);
       } else {
-        this.spawnPuffs(ev.x, groundY + ev.y, ev.z, 0x334155, 4, 0.9, 1.1, 0.35, 0.9, 0.4, 0.42);
+        this.spawnPuffs(ev.x, groundY + ev.y, ev.z, pSmoke, 3, 0.9, 1.1, 0.32, 0.9, 0.4, 0.40);
       }
       return;
     }
@@ -4945,38 +5274,37 @@ export class VFXManager {
         const fz = ev.dirZ ?? 1;
 
         if (fId === 'marjohn') {
-          this.spawnTracer(ev.originX, oy, ev.originZ, ev.x, dy, ev.z, 0x2dd4bf, 1.5, 0.26);
-          this.spawnPuffs(ev.originX, oy, ev.originZ, 0xcbd5e1, 5, 0.9, 1.4, 0.4, 1.3, 0.48, 0.52);
-          this.spawnGhost(ev.originX, origGround, ev.originZ, 0x2dd4bf, 0, 0, 0, 0.26, 0.5);
+          this.spawnTracer(ev.originX, oy, ev.originZ, ev.x, dy, ev.z, pMain, 1.35, 0.26);
+          this.spawnPuffs(ev.originX, oy, ev.originZ, pSmoke, 4, 0.9, 1.4, 0.36, 1.2, 0.45, 0.46);
+          this.spawnGhost(ev.originX, origGround, ev.originZ, pSec, 0, 0, 0, 0.26, 0.48);
         } else if (fId === 'prime') {
-          this.spawnCoreFlash(ev.originX, oy, ev.originZ, 0xfb923c, 1.25, 0.12);
-          this.spawnCracks(ev.originX + fx * 1.4, origGround, ev.originZ + fz * 1.4, 0xea580c, 3, 1.25, 0.8);
-          this.spawnPuffs(ev.originX, origGround + 0.35, ev.originZ, 0x1c1917, 5, 1.0, 1.3, 0.35, 1.2, 0.5, 0.55);
-          this.spawnSparks(ev.x, dy, ev.z, 0xf97316, 12, 1.1, 10, 0.36);
+          this.spawnCoreFlash(ev.originX, oy, ev.originZ, pCore, 1.25, 0.12);
+          this.spawnCracks(ev.originX + fx * 1.4, origGround, ev.originZ + fz * 1.4, pMain, 3, 1.25, 0.8);
+          this.spawnPuffs(ev.originX, origGround + 0.35, ev.originZ, pSmoke, 4, 1.0, 1.3, 0.34, 1.15, 0.46, 0.50);
+          this.spawnSparks(ev.x, dy, ev.z, pTrail, 10, 1.1, 10, 0.36);
         } else if (fId === 'damen') {
-          const isAsc = ev.skinId === 'ascended';
-          this.spawnPuffs(ev.originX, origGround + 0.25, ev.originZ, isAsc ? 0x09090b : 0x475569, 6, 1.0, 1.0, 0.3, 1.0, 0.44, 0.5);
-          this.spawnTracer(ev.originX, oy - 0.3, ev.originZ, ev.x, dy - 0.3, ev.z, isAsc ? 0x18181b : 0xd97706, 0.75, 0.16);
+          this.spawnPuffs(ev.originX, origGround + 0.25, ev.originZ, pSmoke, 4, 1.0, 1.0, 0.28, 0.95, 0.42, 0.46);
+          this.spawnTracer(ev.originX, oy - 0.3, ev.originZ, ev.x, dy - 0.3, ev.z, pal.isDarkCore ? pSec : pMain, 0.72, 0.16);
         } else if (fId === 'khen') {
-          this.spawnCoreFlash(ev.originX, oy, ev.originZ, 0x7e22ce, 1.35, 0.14);
-          this.spawnShockwave(ev.originX, oy, ev.originZ, 0xa855f7, 3.0, 0.34, Math.PI * 0.5);
-          this.spawnPuffs(ev.originX, oy, ev.originZ, 0x09090b, 6, 1.1, 1.4, 0.45, 1.4, 0.55, 0.68);
-          this.spawnCoreFlash(ev.x, dy, ev.z, 0xa855f7, 1.35, 0.14);
-          this.spawnShockwave(ev.x, dy, ev.z, 0x7e22ce, 3.0, 0.34, Math.PI * 0.5);
-          this.spawnPuffs(ev.x, dy, ev.z, 0x09090b, 6, 1.1, 1.4, 0.45, 1.4, 0.55, 0.68);
-          this.spawnTracer(ev.originX, oy, ev.originZ, ev.x, dy, ev.z, 0x7e22ce, 1.2, 0.22);
-          this.spawnGhost(ev.originX, origGround, ev.originZ, 0x581c87, 0, 0, 0, 0.26, 0.6);
+          this.spawnCoreFlash(ev.originX, oy, ev.originZ, pSec, 1.3, 0.14);
+          this.spawnShockwave(ev.originX, oy, ev.originZ, pMain, 3.0, 0.34, Math.PI * 0.5);
+          this.spawnPuffs(ev.originX, oy, ev.originZ, pSmoke, 4, 1.1, 1.3, 0.40, 1.3, 0.50, 0.58);
+          this.spawnCoreFlash(ev.x, dy, ev.z, pMain, 1.3, 0.14);
+          this.spawnShockwave(ev.x, dy, ev.z, pSec, 3.0, 0.34, Math.PI * 0.5);
+          this.spawnPuffs(ev.x, dy, ev.z, pSmoke, 4, 1.1, 1.3, 0.40, 1.3, 0.50, 0.58);
+          this.spawnTracer(ev.originX, oy, ev.originZ, ev.x, dy, ev.z, pTrail, 1.1, 0.22);
+          this.spawnGhost(ev.originX, origGround, ev.originZ, pSec, 0, 0, 0, 0.26, 0.54);
         } else {
-          this.spawnCoreFlash(ev.originX, oy, ev.originZ, 0xfef9c3, 1.4, 0.12);
-          this.spawnShockTorus(ev.originX, oy, ev.originZ, 0xf59e0b, 0.35, 2.3, 0.26);
-          this.spawnCrescentRibbon(ev.originX, oy, ev.originZ, yaw, 0.15, 0x06b6d4, 0xfef9c3, 1.3, 22, 0.22, Math.PI * 0.46);
-          this.spawnLightningSpline(ev.originX, oy, ev.originZ, ev.x, dy, ev.z, 0x38bdf8, 0.2, 0.26, 0.42);
-          this.spawnLightningSpline(ev.originX, oy + 0.3, ev.originZ, ev.x, dy + 0.3, ev.z, 0xfef08a, 0.14, 0.22, 0.38);
-          this.spawnShockTorus(ev.x, dy, ev.z, 0x06b6d4, 0.35, 2.1, 0.24);
-          this.spawnSparks(ev.originX, oy, ev.originZ, 0xfef9c3, 10, 1.2, 4, 0.28);
+          this.spawnCoreFlash(ev.originX, oy, ev.originZ, pCore, 1.4, 0.12);
+          this.spawnShockTorus(ev.originX, oy, ev.originZ, pMain, 0.35, 2.3, 0.26);
+          this.spawnCrescentRibbon(ev.originX, oy, ev.originZ, yaw, 0.15, pSec, pCore, 1.3, 22, 0.22, Math.PI * 0.46);
+          this.spawnLightningSpline(ev.originX, oy, ev.originZ, ev.x, dy, ev.z, pSec, 0.2, 0.26, 0.42);
+          this.spawnLightningSpline(ev.originX, oy + 0.3, ev.originZ, ev.x, dy + 0.3, ev.z, pTrail, 0.14, 0.22, 0.38);
+          this.spawnShockTorus(ev.x, dy, ev.z, pSec, 0.35, 2.1, 0.24);
+          this.spawnSparks(ev.originX, oy, ev.originZ, pCore, 9, 1.2, 4, 0.28);
         }
       } else {
-        this.spawnGhost(ev.x, groundY + Math.max(0, ev.y - 0.9), ev.z, ev.colorHex, 0, 0, 0, 0.25, 0.52);
+        this.spawnGhost(ev.x, groundY + Math.max(0, ev.y - 0.9), ev.z, pBright, 0, 0, 0, 0.25, 0.50);
       }
       return;
     }
@@ -4984,12 +5312,12 @@ export class VFXManager {
     if (ev.kind === 'lasso') {
       if (ev.originX !== undefined && ev.originZ !== undefined) {
         const og = getMapTerrainHeight(mapId, ev.originX, ev.originZ);
-        this.spawnTether(ev.originX, og + (ev.originY ?? 1.0), ev.originZ, ev.x, groundY + ev.y, ev.z, 0xf59e0b, 0.34);
+        this.spawnTether(ev.originX, og + (ev.originY ?? 1.0), ev.originZ, ev.x, groundY + ev.y, ev.z, pBright, 0.34);
       }
-      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, 0xfef08a, 1.25, 0.11);
-      this.spawnShockwave(ev.x, groundY + ev.y, ev.z, 0xd97706, 2.7, 0.3, -Math.PI * 0.5, true);
-      this.spawnPuffs(ev.x, groundY + ev.y, ev.z, 0x475569, 4, 0.8, 1.0, 0.35, 0.9, 0.4, 0.44);
-      this.spawnSparks(ev.x, groundY + ev.y, ev.z, 0xf59e0b, 12, 1.0, 8, 0.32);
+      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, pCore, 1.25, 0.11);
+      this.spawnShockwave(ev.x, groundY + ev.y, ev.z, pSec, 2.7, 0.3, -Math.PI * 0.5, true);
+      this.spawnPuffs(ev.x, groundY + ev.y, ev.z, pSmoke, 3, 0.8, 1.0, 0.32, 0.88, 0.38, 0.42);
+      this.spawnSparks(ev.x, groundY + ev.y, ev.z, pTrail, 10, 1.0, 8, 0.32);
       return;
     }
 
@@ -5004,10 +5332,10 @@ export class VFXManager {
       }
 
       if (fId === 'marjohn' && slot === 4) {
-        this.spawnCoreFlash(ev.x, groundY + 1.4, ev.z, 0x99f6e4, 2.2, 0.2);
-        this.spawnFunnel(ev.x, groundY, ev.z, 0x2dd4bf, 1.4, 5.8, 4.2, 0.65, 26);
-        this.spawnShockwave(ev.x, groundY, ev.z, 0x14b8a6, 12.0, 0.62);
-        this.spawnPuffs(ev.x, groundY + 1.0, ev.z, 0xcbd5e1, 10, 2.4, 2.8, 0.75, 2.4, 0.65, 0.54);
+        this.spawnCoreFlash(ev.x, groundY + 1.4, ev.z, pCore, 2.1, 0.2);
+        this.spawnFunnel(ev.x, groundY, ev.z, pMain, 1.4, 5.8, 4.2, 0.65, 26);
+        this.spawnShockwave(ev.x, groundY, ev.z, pSec, 12.0, 0.62);
+        this.spawnPuffs(ev.x, groundY + 1.0, ev.z, pSmoke, 6, 2.2, 2.5, 0.65, 2.2, 0.58, 0.48);
         for (let l = 0; l < 5; l++) {
           const ang = (l / 5) * Math.PI * 2 + Math.random() * 0.4;
           this.spawnLightningSpline(
@@ -5017,34 +5345,33 @@ export class VFXManager {
             ev.x + Math.cos(ang) * 9.5,
             groundY + 0.4 + Math.random() * 2.4,
             ev.z + Math.sin(ang) * 9.5,
-            l % 2 === 0 ? 0x5eead4 : 0x38bdf8,
+            l % 2 === 0 ? pTrail : pCore,
             0.22,
             0.28,
             0.42
           );
         }
-        this.spawnVortexDebris(ev.x, groundY + 0.4, ev.z, 7.5, 0x78716c, 20);
+        this.spawnVortexDebris(ev.x, groundY + 0.4, ev.z, 7.5, pMain, 16);
       } else if (fId === 'prime' && slot === 3) {
-        this.spawnCoreFlash(ev.x, groundY + 0.6, ev.z, 0xfbbf24, 1.85, 0.14);
-        this.spawnShockwave(ev.x, groundY, ev.z, 0xdc2626, 6.4, 0.48);
-        this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, 0xea580c, 3, 2.2, 1.4);
-        this.spawnCracks(ev.x, groundY, ev.z, 0xea580c, 6, 1.8, 0.95);
+        this.spawnCoreFlash(ev.x, groundY + 0.6, ev.z, pCore, 1.85, 0.14);
+        this.spawnShockwave(ev.x, groundY, ev.z, pSec, 6.4, 0.48);
+        this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, pMain, 3, 2.2, 1.4);
+        this.spawnCracks(ev.x, groundY, ev.z, pMain, 6, 1.8, 0.95);
         for (let j = 0; j < 6; j++) {
           const a = (j / 6) * Math.PI * 2;
-          this.spawnPillar(ev.x + Math.cos(a) * 2.2, groundY, ev.z + Math.sin(a) * 2.2, 0xea580c, 0.35, 0.38);
+          this.spawnPillar(ev.x + Math.cos(a) * 2.2, groundY, ev.z + Math.sin(a) * 2.2, pMain, 0.35, 0.38);
         }
-        this.spawnPuffs(ev.x, groundY + 0.4, ev.z, 0x1c1917, 10, 1.9, 2.8, 0.55, 2.0, 0.68, 0.68);
+        this.spawnPuffs(ev.x, groundY + 0.4, ev.z, pSmoke, 6, 1.8, 2.4, 0.48, 1.85, 0.60, 0.58);
       } else if (fId === 'prime' && slot === 4) {
-        this.spawnCoreFlash(ev.x, groundY + 1.2, ev.z, 0xfbbf24, 2.4, 0.2);
-        this.spawnPillar(ev.x, groundY, ev.z, 0xdc2626, 2.3, 0.68);
-        this.spawnShockwave(ev.x, groundY, ev.z, 0xea580c, 11.2, 0.6);
-        this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, 0xdc2626, 4, 3.6, 1.8);
-        this.spawnCracks(ev.x, groundY, ev.z, 0xea580c, 8, 2.8, 1.2);
-        this.spawnSparks(ev.x, groundY + 4.5, ev.z, 0xf97316, 28, 1.4, 18, 0.72);
-        this.spawnPuffs(ev.x, groundY + 0.6, ev.z, 0x1c1917, 12, 2.3, 3.4, 0.7, 2.4, 0.78, 0.72);
+        this.spawnCoreFlash(ev.x, groundY + 1.2, ev.z, pCore, 2.3, 0.2);
+        this.spawnPillar(ev.x, groundY, ev.z, pSec, 2.3, 0.68);
+        this.spawnShockwave(ev.x, groundY, ev.z, pMain, 11.2, 0.6);
+        this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, pSec, 4, 3.6, 1.8);
+        this.spawnCracks(ev.x, groundY, ev.z, pMain, 8, 2.8, 1.2);
+        this.spawnSparks(ev.x, groundY + 4.5, ev.z, pTrail, 20, 1.4, 18, 0.72);
+        this.spawnPuffs(ev.x, groundY + 0.6, ev.z, pSmoke, 7, 2.1, 3.0, 0.6, 2.2, 0.68, 0.62);
       } else if (fId === 'damen' && slot === 4) {
-        const isAsc = ev.skinId === 'ascended';
-        this.spawnCoreFlash(ev.x, groundY + 1.2, ev.z, isAsc ? 0xcbd5e1 : 0xfef08a, 1.7, 0.11);
+        this.spawnCoreFlash(ev.x, groundY + 1.2, ev.z, pCore, 1.7, 0.11);
         for (const sp of [-0.34, -0.17, 0, 0.17, 0.34]) {
           const ang = Math.atan2(fx, fz) + sp;
           this.spawnTracer(
@@ -5054,46 +5381,46 @@ export class VFXManager {
             ev.x + Math.sin(ang) * 14.5,
             groundY + 1.15,
             ev.z + Math.cos(ang) * 14.5,
-            isAsc ? 0x09090b : 0xf59e0b,
-            0.95,
+            pal.isDarkCore ? pMain : pTrail,
+            0.90,
             0.18
           );
         }
-        this.spawnShockwave(ev.x, groundY, ev.z, isAsc ? 0x18181b : 0xd97706, 5.8, 0.42);
-        this.spawnPuffs(ev.x, groundY + 1.0, ev.z, isAsc ? 0x09090b : 0x475569, 8, 1.6, 1.5, 0.4, 1.3, 0.48, 0.56);
+        this.spawnShockwave(ev.x, groundY, ev.z, pal.isDarkCore ? pSec : pMain, 5.8, 0.42);
+        this.spawnPuffs(ev.x, groundY + 1.0, ev.z, pSmoke, 5, 1.5, 1.4, 0.36, 1.2, 0.45, 0.50);
       } else if (fId === 'khen' && slot === 4) {
-        this.spawnCoreFlash(ev.x, groundY + 1.1, ev.z, 0xddd6fe, 1.25, 0.18);
-        this.spawnShockwave(ev.x, groundY, ev.z, 0x7e22ce, 8.0, 0.52);
-        this.spawnSlash(ev.x + fx * 1.5, groundY + 1.1, ev.z + fz * 1.5, yaw, 0xa855f7, 2.1, Math.PI * 0.15, 24, 0.75);
-        this.spawnSlash(ev.x + fx * 1.5, groundY + 1.1, ev.z + fz * 1.5, yaw, 0x7e22ce, 2.1, Math.PI * 0.15, -24, -0.75);
-        this.spawnPuffs(ev.x, groundY + 0.7, ev.z, 0x09090b, 10, 2.2, 2.2, 0.6, 2.2, 0.68, 0.74);
+        this.spawnCoreFlash(ev.x, groundY + 1.1, ev.z, pCore, 1.25, 0.18);
+        this.spawnShockwave(ev.x, groundY, ev.z, pSec, 8.0, 0.52);
+        this.spawnSlash(ev.x + fx * 1.5, groundY + 1.1, ev.z + fz * 1.5, yaw, pMain, 2.1, Math.PI * 0.15, 24, 0.75, 0.24, pCore);
+        this.spawnSlash(ev.x + fx * 1.5, groundY + 1.1, ev.z + fz * 1.5, yaw, pSec, 2.1, Math.PI * 0.15, -24, -0.75, 0.24, pTrail);
+        this.spawnPuffs(ev.x, groundY + 0.7, ev.z, pSmoke, 6, 2.0, 2.0, 0.52, 2.0, 0.62, 0.62);
       } else if (fId === 'prime' && slot === 0) {
-        this.spawnPointLightFlash(ev.x, groundY + 1.0, ev.z, 0xdc2626, 5.4, 0.22, 11);
-        this.spawnCoreFlash(ev.x, groundY + 0.5, ev.z, 0xfbbf24, 1.75, 0.13);
-        this.spawnShockwave(ev.x, groundY, ev.z, 0xdc2626, 4.6, 0.36);
-        this.spawnShockwave(ev.x, groundY + 0.08, ev.z, 0xea580c, 3.2, 0.28);
-        this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, 0xea580c, 2, 1.75, 1.2);
-        this.spawnCracks(ev.x, groundY, ev.z, 0xea580c, 6, 1.4, 0.85);
-        this.spawnPuffs(ev.x, groundY + 0.35, ev.z, 0x1c1917, 7, 1.6, 2.2, 0.45, 1.7, 0.58, 0.64);
+        this.spawnPointLightFlash(ev.x, groundY + 1.0, ev.z, pSec, 5.4, 0.22, 11);
+        this.spawnCoreFlash(ev.x, groundY + 0.5, ev.z, pCore, 1.75, 0.13);
+        this.spawnShockwave(ev.x, groundY, ev.z, pSec, 4.6, 0.36);
+        this.spawnShockwave(ev.x, groundY + 0.08, ev.z, pMain, 3.2, 0.28);
+        this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, pMain, 2, 1.75, 1.2);
+        this.spawnCracks(ev.x, groundY, ev.z, pMain, 6, 1.4, 0.85);
+        this.spawnPuffs(ev.x, groundY + 0.35, ev.z, pSmoke, 5, 1.5, 2.0, 0.42, 1.6, 0.54, 0.56);
       } else if (fId === 'jm' && slot === 3) {
-        this.spawnCraterSlam(ev.x, groundY, ev.z, ev.isComboLink ? 5.2 : 4.2, 0xf59e0b, 0x06b6d4, Boolean(ev.isComboLink));
+        this.spawnCraterSlam(ev.x, groundY, ev.z, ev.isComboLink ? 5.2 : 4.2, pMain, pSec, Boolean(ev.isComboLink), pCore);
       } else {
-        this.spawnPointLightFlash(ev.x, groundY + Math.max(0.6, ev.y), ev.z, ev.colorHex, 5.4, 0.24, 12);
-        this.spawnCoreFlash(ev.x, groundY + Math.max(0.4, ev.y), ev.z, ev.colorHex, 1.45, 0.14);
-        this.spawnShockwave(ev.x, groundY + Math.max(0, ev.y - 0.1), ev.z, ev.colorHex, 6.6, 0.48);
-        this.spawnShockwave(ev.x, groundY + Math.max(0, ev.y - 0.05), ev.z, 0xfef9c3, 4.2, 0.3);
+        this.spawnPointLightFlash(ev.x, groundY + Math.max(0.6, ev.y), ev.z, pBright, 5.4, 0.24, 12);
+        this.spawnCoreFlash(ev.x, groundY + Math.max(0.4, ev.y), ev.z, pCore, 1.45, 0.14);
+        this.spawnShockwave(ev.x, groundY + Math.max(0, ev.y - 0.1), ev.z, pBright, 6.6, 0.48);
+        this.spawnShockwave(ev.x, groundY + Math.max(0, ev.y - 0.05), ev.z, pTrail, 4.2, 0.3);
       }
       return;
     }
 
     if (ev.kind === 'beam') {
-      this.spawnPointLightFlash(ev.x, groundY + ev.y + 0.5, ev.z, 0xf59e0b, 6.8, 0.35, 15);
-      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, 0xfef9c3, 2.2, 0.22);
-      this.spawnBeam(ev.x, groundY + ev.y, ev.z, ev.dirX ?? 0, ev.dirZ ?? 1, ev.colorHex);
-      this.spawnBeamVTrench(ev.x, groundY, ev.z, ev.dirX ?? 0, ev.dirZ ?? 1, ev.radius ?? 16, ev.colorHex);
-      this.spawnSpikeCrown(ev.x, groundY, ev.z, 0xfef08a, 0x06b6d4, 1.15, 0.45);
-      this.spawnShockTorus(ev.x, groundY + 0.45, ev.z, 0x06b6d4, 0.6, 5.2, 0.45);
-      this.spawnSparks(ev.x, groundY + ev.y, ev.z, 0xf59e0b, 22, 1.6, 4, 0.45);
+      this.spawnPointLightFlash(ev.x, groundY + ev.y + 0.5, ev.z, pBright, 6.8, 0.35, 15);
+      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, pCore, 2.2, 0.22);
+      this.spawnBeam(ev.x, groundY + ev.y, ev.z, ev.dirX ?? 0, ev.dirZ ?? 1, pBright, pSec, pCore);
+      this.spawnBeamVTrench(ev.x, groundY, ev.z, ev.dirX ?? 0, ev.dirZ ?? 1, ev.radius ?? 16, pSec);
+      this.spawnSpikeCrown(ev.x, groundY, ev.z, pMain, pSec, 1.15, 0.45);
+      this.spawnShockTorus(ev.x, groundY + 0.45, ev.z, pSec, 0.6, 5.2, 0.45);
+      this.spawnSparks(ev.x, groundY + ev.y, ev.z, pTrail, 16, 1.6, 4, 0.45);
       return;
     }
 
@@ -5104,9 +5431,10 @@ export class VFXManager {
         groundY,
         ev.z,
         rad,
-        ev.colorHex === 0x38bdf8 ? 0x06b6d4 : 0xf59e0b,
-        ev.colorHex === 0x38bdf8 ? 0xf59e0b : 0x06b6d4,
-        Boolean(ev.isCounter)
+        ev.isCounter ? pSec : pMain,
+        ev.isCounter ? pMain : pSec,
+        Boolean(ev.isCounter),
+        pCore
       );
       return;
     }
@@ -5115,17 +5443,17 @@ export class VFXManager {
       const rad = ev.radius ?? 2.0;
       const roll = ((ev.comboStep ?? 1) % 2 === 0 ? -0.58 : 0.58);
       const spin = ((ev.comboStep ?? 1) % 2 === 0 ? -24 : 24);
-      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, 0xfef9c3, 1.25, 0.11);
-      this.spawnShockTorus(ev.x, groundY + ev.y, ev.z, 0xf59e0b, 0.3, 1.6, 0.22);
-      this.spawnCrescentRibbon(ev.x, groundY + ev.y, ev.z, yaw, roll, 0x06b6d4, 0xfef9c3, Math.max(1.25, rad * 0.72), spin, 0.26);
-      this.spawnSparks(ev.x, groundY + ev.y, ev.z, ev.colorHex, 9, 1.15, 6, 0.28);
+      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, pCore, 1.25, 0.11);
+      this.spawnShockTorus(ev.x, groundY + ev.y, ev.z, pMain, 0.3, 1.6, 0.22);
+      this.spawnCrescentRibbon(ev.x, groundY + ev.y, ev.z, yaw, roll, pSec, pCore, Math.max(1.25, rad * 0.72), spin, 0.26);
+      this.spawnSparks(ev.x, groundY + ev.y, ev.z, pTrail, 8, 1.15, 6, 0.28);
       return;
     }
 
     if (ev.kind === 'pillarShatter') {
       const rad = ev.radius ?? 6.2;
-      this.spawnCraterSlam(ev.x, groundY, ev.z, rad * 0.9, 0xf59e0b, 0x06b6d4, true);
-      this.spawnPuffs(ev.x, groundY + 1.0, ev.z, 0x334155, 8, 2.2, 2.4, 0.65, 2.3, 0.55, 0.56);
+      this.spawnCraterSlam(ev.x, groundY, ev.z, rad * 0.9, pMain, pSec, true, pCore);
+      this.spawnPuffs(ev.x, groundY + 1.0, ev.z, pSmoke, 5, 2.0, 2.2, 0.55, 2.0, 0.52, 0.50);
       return;
     }
 
@@ -5133,25 +5461,25 @@ export class VFXManager {
       const fx = ev.dirX ?? 0;
       const fz = ev.dirZ ?? 1;
       const len = Math.min(20, ev.radius ?? 16);
-      this.spawnBeamVTrench(ev.x, groundY, ev.z, fx, fz, len, ev.colorHex);
-      this.spawnShockTorus(ev.x, groundY + 0.45, ev.z, ev.colorHex, 0.55, 4.2, 0.35);
+      this.spawnBeamVTrench(ev.x, groundY, ev.z, fx, fz, len, pSec);
+      this.spawnShockTorus(ev.x, groundY + 0.45, ev.z, pBright, 0.55, 4.2, 0.35);
       return;
     }
 
     if (ev.kind === 'chargeAura') {
       const rad = ev.radius ?? 4.0;
-      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, 0xfef9c3, 1.8, 0.22);
-      this.spawnShockTorus(ev.x, groundY + Math.max(0.4, ev.y), ev.z, ev.colorHex, 0.5, rad * 0.95, 0.38);
-      this.spawnShockwave(ev.x, groundY + 0.08, ev.z, 0xf59e0b, rad * 1.1, 0.42, -Math.PI * 0.5, true);
+      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, pCore, 1.8, 0.22);
+      this.spawnShockTorus(ev.x, groundY + Math.max(0.4, ev.y), ev.z, pSec, 0.5, rad * 0.95, 0.38);
+      this.spawnShockwave(ev.x, groundY + 0.08, ev.z, pMain, rad * 1.1, 0.42, -Math.PI * 0.5, true);
       this.spawnCraterSlabs(ev.x, groundY, ev.z, rad * 0.7, 7, 0.55);
       return;
     }
 
     if (ev.kind === 'skyComboStep') {
-      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, 0xfef9c3, 1.75, 0.14);
-      this.spawnCrescentRibbon(ev.x, groundY + ev.y, ev.z, yaw, 0.45, 0x06b6d4, 0xfef9c3, 1.85, 24, 0.28);
-      this.spawnShockTorus(ev.x, groundY + ev.y, ev.z, 0xf59e0b, 0.4, 2.8, 0.28);
-      this.spawnSparks(ev.x, groundY + ev.y, ev.z, 0xfef08a, 14, 1.4, 4, 0.32);
+      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, pCore, 1.75, 0.14);
+      this.spawnCrescentRibbon(ev.x, groundY + ev.y, ev.z, yaw, 0.45, pSec, pCore, 1.85, 24, 0.28);
+      this.spawnShockTorus(ev.x, groundY + ev.y, ev.z, pMain, 0.4, 2.8, 0.28);
+      this.spawnSparks(ev.x, groundY + ev.y, ev.z, pTrail, 12, 1.4, 4, 0.32);
       return;
     }
 
@@ -5164,18 +5492,18 @@ export class VFXManager {
 
     if (ev.kind === 'comboLink' || ev.kind === 'overdrive') {
       this.spawnComboLinkBridge(ev, mapId);
-      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, 0xfef9c3, 1.55, 0.14);
-      this.spawnPillar(ev.x, groundY, ev.z, ev.colorHex, 1.15);
-      this.spawnShockwave(ev.x, groundY, ev.z, ev.colorHex, 5.8);
+      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, pCore, 1.55, 0.14);
+      this.spawnPillar(ev.x, groundY, ev.z, pBright, 1.15);
+      this.spawnShockwave(ev.x, groundY, ev.z, pBright, 5.8);
       return;
     }
 
     if (ev.kind === 'clashStart' || ev.kind === 'clashWin') {
-      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, 0xfef9c3, 2.2, 0.18);
-      this.spawnShockwave(ev.x, groundY + Math.max(0, ev.y - 1.0), ev.z, 0xf59e0b, ev.kind === 'clashWin' ? 8.2 : 4.8);
-      this.spawnSparks(ev.x, groundY + ev.y, ev.z, 0xfef08a, 24, 1.5);
+      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, pCore, 2.2, 0.18);
+      this.spawnShockwave(ev.x, groundY + Math.max(0, ev.y - 1.0), ev.z, pBright, ev.kind === 'clashWin' ? 8.2 : 4.8);
+      this.spawnSparks(ev.x, groundY + ev.y, ev.z, pTrail, 18, 1.5);
       if (ev.kind === 'clashWin') {
-        this.spawnPillar(ev.x, groundY, ev.z, ev.colorHex, 1.4);
+        this.spawnPillar(ev.x, groundY, ev.z, pSec, 1.4);
       }
       return;
     }
@@ -5184,21 +5512,26 @@ export class VFXManager {
       this.spawnCoreFlash(ev.x, groundY + 1.0, ev.z, 0xfef9c3, 2.2, 0.18);
       this.spawnPillar(ev.x, groundY, ev.z, 0xf59e0b, 2.4);
       this.spawnShockwave(ev.x, groundY, ev.z, 0xf59e0b, 7.5);
-      this.spawnSparks(ev.x, groundY + 1.0, ev.z, 0xf59e0b, 24, 1.5);
+      this.spawnSparks(ev.x, groundY + 1.0, ev.z, 0xf59e0b, 18, 1.5);
       this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, 0xf59e0b, 3, 2.1, 1.2);
       this.spawnCracks(ev.x, groundY, ev.z, 0xf59e0b, 6, 1.8, 1.0);
       return;
     }
 
     if (ev.kind === 'block') {
-      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, ev.colorHex, 0.85, 0.1);
-      this.spawnSparks(ev.x, groundY + ev.y, ev.z, ev.colorHex, 6, 0.8);
+      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, pCore, 0.85, 0.1);
+      this.spawnSparks(ev.x, groundY + ev.y, ev.z, pBright, 6, 0.8);
       return;
     }
 
     if (ev.kind === 'jump') {
-      this.spawnShockwave(ev.x, groundY + Math.max(0, ev.y - 0.1), ev.z, ev.colorHex, 1.9, 0.3);
-      this.spawnPuffs(ev.x, groundY + ev.y, ev.z, 0x94a3b8, 3, 0.6, 0.8, 0.25, 0.75, 0.35, 0.42);
+      this.spawnShockwave(ev.x, groundY + Math.max(0, ev.y - 0.1), ev.z, pBright, 1.9, 0.3);
+      this.spawnPuffs(ev.x, groundY + ev.y, ev.z, pSmoke, 3, 0.6, 0.8, 0.25, 0.75, 0.35, 0.40);
+      return;
+    }
+
+    if (ev.kind === 'emoteStart' && ev.emoteId) {
+      this.spawnEmoteStartVfx(ev.x, groundY + Math.max(0, ev.y), ev.z, ev.emoteId, ev.dirX ?? 0, ev.dirZ ?? 1);
       return;
     }
 
@@ -5222,7 +5555,7 @@ export class VFXManager {
       this.spawnPointLightFlash(ev.x, groundY + 1.0, ev.z, ev.colorHex, 6.2, 0.28, 12);
       this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, ev.colorHex, 1.95, 0.18);
       this.spawnShockwave(ev.x, groundY + 0.25, ev.z, ev.colorHex, r, 0.48);
-      this.spawnSparks(ev.x, groundY + ev.y, ev.z, ev.colorHex, 20, 1.5, 8, 0.44);
+      this.spawnSparks(ev.x, groundY + ev.y, ev.z, ev.colorHex, 18, 1.5, 8, 0.44);
       return;
     }
 
@@ -5230,7 +5563,91 @@ export class VFXManager {
       const r = ev.radius ?? 5.2;
       this.spawnCoreFlash(ev.x, groundY + 0.6, ev.z, 0x38bdf8, 1.85, 0.18);
       this.spawnShockwave(ev.x, groundY + 0.26, ev.z, 0x06b6d4, r, 0.55);
-      this.spawnSparks(ev.x, groundY + 0.6, ev.z, 0xbae6fd, 18, 1.4, 4, 0.46);
+      this.spawnSparks(ev.x, groundY + 0.6, ev.z, 0xbae6fd, 16, 1.4, 4, 0.46);
+      return;
+    }
+
+    if (ev.kind === 'gunShot') {
+      const oy = getMapTerrainHeight(mapId, ev.originX ?? ev.x, ev.originZ ?? ev.z) + (ev.originY ?? 1.15);
+      const sx = ev.originX ?? ev.x;
+      const sz = ev.originZ ?? ev.z;
+      const fx = ev.dirX ?? 0;
+      const fz = ev.dirZ ?? 1;
+      this.spawnCoreFlash(sx + fx * 0.6, oy, sz + fz * 0.6, ev.colorHex, 1.05, 0.1);
+      this.spawnTracer(sx, oy, sz, sx + fx * 8.5, oy, sz + fz * 8.5, ev.colorHex, 0.55, 0.12);
+      this.spawnSparks(sx + fx * 0.7, oy, sz + fz * 0.7, ev.colorHex, 6, 0.9, 6, 0.2);
+      return;
+    }
+
+    if (ev.kind === 'sniperShot') {
+      const oy = getMapTerrainHeight(mapId, ev.originX ?? ev.x, ev.originZ ?? ev.z) + (ev.originY ?? 1.15);
+      const sx = ev.originX ?? ev.x;
+      const sz = ev.originZ ?? ev.z;
+      const fx = ev.dirX ?? 0;
+      const fz = ev.dirZ ?? 1;
+      const reach = ev.radius ?? 42;
+      this.spawnPointLightFlash(sx, oy + 0.2, sz, 0xfacc15, 7.2, 0.24, 14);
+      this.spawnCoreFlash(sx + fx * 0.8, oy, sz + fz * 0.8, 0xfef08a, 2.2, 0.2);
+      this.spawnTracer(sx, oy, sz, sx + fx * reach, oy, sz + fz * reach, 0xfacc15, 1.6, 0.36);
+      this.spawnShockwave(sx, groundY + 0.3, sz, 0xfacc15, 4.6, 0.36);
+      this.spawnSparks(sx + fx * 0.8, oy, sz + fz * 0.8, 0xfef08a, 16, 1.5, 8, 0.36);
+      return;
+    }
+
+    if (ev.kind === 'chestOpen') {
+      this.spawnPointLightFlash(ev.x, groundY + 1.0, ev.z, ev.colorHex, 6.2, 0.28, 12);
+      this.spawnCoreFlash(ev.x, groundY + 0.9, ev.z, ev.colorHex, 2.0, 0.2);
+      this.spawnPillar(ev.x, groundY, ev.z, ev.colorHex, 1.15, 0.55);
+      this.spawnShockwave(ev.x, groundY + 0.22, ev.z, ev.colorHex, 4.8, 0.45);
+      this.spawnSparks(ev.x, groundY + 0.9, ev.z, 0xfef08a, 18, 1.4, 10, 0.44);
+      return;
+    }
+
+    if (ev.kind === 'bombExplode') {
+      const r = ev.radius ?? 5.4;
+      if (ev.originX !== undefined && ev.originZ !== undefined) {
+        const oy = getMapTerrainHeight(mapId, ev.originX, ev.originZ) + (ev.originY ?? 1.2);
+        this.spawnTracer(ev.originX, oy, ev.originZ, ev.x, groundY + 0.35, ev.z, ev.colorHex, 1.1, 0.22);
+      }
+      this.spawnPointLightFlash(ev.x, groundY + 1.2, ev.z, 0xf97316, 8.0, 0.32, 16);
+      this.spawnCoreFlash(ev.x, groundY + 0.8, ev.z, 0xfef08a, 2.6, 0.22);
+      this.spawnShockwave(ev.x, groundY + 0.2, ev.z, 0xef4444, r * 1.3, 0.52);
+      this.spawnCracks(ev.x, groundY, ev.z, 0xef4444, 6, 2.2, 1.0);
+      this.spawnPuffs(ev.x, groundY + 0.7, ev.z, 0x334155, 7, 1.8, 2.2, 0.65, 2.0, 0.6, 0.56);
+      this.spawnSparks(ev.x, groundY + 0.8, ev.z, 0xf97316, 22, 1.8, 12, 0.52);
+      return;
+    }
+
+    if (ev.kind === 'flashbang') {
+      const r = ev.radius ?? 6.2;
+      if (ev.originX !== undefined && ev.originZ !== undefined) {
+        const oy = getMapTerrainHeight(mapId, ev.originX, ev.originZ) + (ev.originY ?? 1.2);
+        this.spawnTracer(ev.originX, oy, ev.originZ, ev.x, groundY + 0.5, ev.z, 0xfef08a, 1.0, 0.2);
+      }
+      this.spawnPointLightFlash(ev.x, groundY + 1.2, ev.z, 0xfef9c3, 9.0, 0.36, 18);
+      this.spawnCoreFlash(ev.x, groundY + 0.9, ev.z, 0xffffff, 3.2, 0.25);
+      this.spawnShockwave(ev.x, groundY + 0.35, ev.z, 0xfde047, r * 1.15, 0.45);
+      this.spawnSparks(ev.x, groundY + 0.9, ev.z, 0xfef08a, 18, 1.5, 8, 0.42);
+      return;
+    }
+
+    if (ev.kind === 'smokeDetonate') {
+      const r = ev.radius ?? 5.8;
+      if (ev.originX !== undefined && ev.originZ !== undefined) {
+        const oy = getMapTerrainHeight(mapId, ev.originX, ev.originZ) + (ev.originY ?? 1.2);
+        this.spawnTracer(ev.originX, oy, ev.originZ, ev.x, groundY + 0.4, ev.z, 0x94a3b8, 0.9, 0.22);
+      }
+      this.spawnCoreFlash(ev.x, groundY + 0.6, ev.z, 0xcbd5e1, 1.6, 0.18);
+      this.spawnShockwave(ev.x, groundY + 0.2, ev.z, 0x94a3b8, r, 0.45);
+      this.spawnPuffs(ev.x, groundY + 1.0, ev.z, 0x475569, 9, 2.4, 2.4, 0.85, 2.4, 0.8, 0.66);
+      return;
+    }
+
+    if (ev.kind === 'supplyDropWave') {
+      this.spawnPointLightFlash(ev.x, groundY + 2.0, ev.z, ev.colorHex, 8.5, 0.42, 16);
+      this.spawnPillar(ev.x, groundY, ev.z, ev.colorHex, 1.8, 0.72);
+      this.spawnShockwave(ev.x, groundY + 0.3, ev.z, ev.colorHex, 8.0, 0.6);
+      this.spawnSparks(ev.x, groundY + 1.4, ev.z, 0xfef08a, 24, 1.7, 12, 0.56);
       return;
     }
 
@@ -5238,91 +5655,96 @@ export class VFXManager {
       this.spawnPointLightFlash(ev.x, groundY + 1.4, ev.z, ev.colorHex, 7.0, 0.36, 15);
       this.spawnPillar(ev.x, groundY, ev.z, ev.colorHex, 1.35, 0.65);
       this.spawnShockwave(ev.x, groundY + 0.25, ev.z, ev.colorHex, 7.2, 0.52);
-      this.spawnSparks(ev.x, groundY + 1.1, ev.z, ev.colorHex, 22, 1.5, 8, 0.48);
+      this.spawnSparks(ev.x, groundY + 1.1, ev.z, ev.colorHex, 20, 1.5, 8, 0.48);
       return;
     }
 
     if (ev.kind === 'fireballCharge') {
-      this.spawnSpellSigil(ev.x, groundY, ev.z, 0xf59e0b, 4.2, 1.15);
-      this.spawnCoreFlash(ev.x, groundY + 1.2, ev.z, 0xfef9c3, 2.2, 0.22);
-      this.spawnPillar(ev.x, groundY, ev.z, 0xf59e0b, 1.35, 0.65);
-      this.spawnShockwave(ev.x, groundY, ev.z, 0xf59e0b, 6.2, 0.55);
-      this.spawnSparks(ev.x, groundY + 1.5, ev.z, 0xfef08a, 24, 1.4, -6, 0.55);
+      this.spawnSpellSigil(ev.x, groundY, ev.z, pMain, 4.2, 1.15, pCore);
+      this.spawnCoreFlash(ev.x, groundY + 1.2, ev.z, pCore, 2.2, 0.22);
+      this.spawnPillar(ev.x, groundY, ev.z, pMain, 1.35, 0.65);
+      this.spawnShockwave(ev.x, groundY, ev.z, pMain, 6.2, 0.55);
+      this.spawnSparks(ev.x, groundY + 1.5, ev.z, pTrail, 18, 1.4, -6, 0.55);
       return;
     }
 
     if (ev.kind === 'fireballLaunch') {
-      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, 0xfef9c3, 2.6, 0.2);
-      this.spawnShockwave(ev.x, groundY + ev.y, ev.z, 0xf59e0b, 7.2, 0.42, Math.PI * 0.5);
-      this.spawnSparks(ev.x, groundY + ev.y, ev.z, 0xfef08a, 28, 1.8, 8, 0.48);
+      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, pCore, 2.5, 0.2);
+      this.spawnShockwave(ev.x, groundY + ev.y, ev.z, pMain, 7.2, 0.42, Math.PI * 0.5);
+      this.spawnSparks(ev.x, groundY + ev.y, ev.z, pTrail, 20, 1.8, 8, 0.48);
       return;
     }
 
     if (ev.kind === 'fireballImpact') {
       const rad = ev.radius ?? 6.2;
+      const fbMain = pMain;
+      const fbSec = pSec;
+      const fbCore = pCore;
+      const fbTrail = pTrail;
+      const fbSmoke = pSmoke;
       if (ev.abilitySlot === 7 && ev.fighterId === 'jm') {
         if (ev.originX !== undefined && ev.originZ !== undefined) {
           const og = getMapTerrainHeight(mapId, ev.originX, ev.originZ);
           const oy = og + (ev.originY ?? 1.8);
-          this.spawnTracer(ev.originX, oy, ev.originZ, ev.x, groundY + 0.4, ev.z, 0xfde047, 2.2, 0.36);
-          this.spawnLightningSpline(ev.originX, oy, ev.originZ, ev.x, groundY + 0.4, ev.z, 0x38bdf8, 0.28, 0.34, 0.48);
+          this.spawnTracer(ev.originX, oy, ev.originZ, ev.x, groundY + 0.4, ev.z, fbMain, 1.9, 0.36);
+          this.spawnLightningSpline(ev.originX, oy, ev.originZ, ev.x, groundY + 0.4, ev.z, fbSec, 0.28, 0.34, 0.48);
         }
-        this.spawnSpellSigil(ev.x, groundY, ev.z, 0xfde047, rad, 1.05);
+        this.spawnSpellSigil(ev.x, groundY, ev.z, fbTrail, rad, 1.05, fbCore);
       }
-      this.spawnPointLightFlash(ev.x, groundY + 1.5, ev.z, 0xf59e0b, 7.4, 0.4, 18);
-      this.spawnCoreFlash(ev.x, groundY + 1.0, ev.z, 0xfef9c3, 3.2, 0.24);
-      this.spawnPillar(ev.x, groundY, ev.z, 0xf59e0b, 2.4, 0.72);
-      this.spawnShockwave(ev.x, groundY, ev.z, 0xfef08a, rad * 1.45, 0.62);
-      this.spawnShockwave(ev.x, groundY + 0.3, ev.z, 0xea580c, rad * 2.0, 0.72);
-      this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, 0xea580c, 4, Math.max(2.2, rad * 0.52), 1.6);
-      this.spawnCracks(ev.x, groundY, ev.z, 0xea580c, 10, 3.0, 1.35);
-      this.spawnSparks(ev.x, groundY + 1.2, ev.z, 0xfef08a, 38, 1.9, 14, 0.68);
-      this.spawnPuffs(ev.x, groundY + 0.8, ev.z, 0x1c1917, 12, 2.6, 3.2, 0.9, 3.2, 0.85, 0.68);
+      this.spawnPointLightFlash(ev.x, groundY + 1.5, ev.z, fbMain, 7.4, 0.4, 18);
+      this.spawnCoreFlash(ev.x, groundY + 1.0, ev.z, fbCore, 3.0, 0.24);
+      this.spawnPillar(ev.x, groundY, ev.z, fbMain, 2.3, 0.72);
+      this.spawnShockwave(ev.x, groundY, ev.z, fbTrail, rad * 1.45, 0.62);
+      this.spawnShockwave(ev.x, groundY + 0.3, ev.z, fbSec, rad * 1.9, 0.72);
+      this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, fbSec, 4, Math.max(2.2, rad * 0.52), 1.6);
+      this.spawnCracks(ev.x, groundY, ev.z, fbSec, 8, 3.0, 1.35);
+      this.spawnSparks(ev.x, groundY + 1.2, ev.z, fbTrail, 26, 1.9, 14, 0.68);
+      this.spawnPuffs(ev.x, groundY + 0.8, ev.z, fbSmoke, 8, 2.4, 2.8, 0.78, 2.8, 0.75, 0.60);
       return;
     }
 
     if (ev.kind === 'ko') {
       const killerId = ev.fighterId;
-      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, 0xfef9c3, 2.4, 0.2);
+      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, pCore, 2.4, 0.2);
       if (killerId === 'prime' || ev.koStyle === 'launch') {
-        this.spawnSparks(ev.x, groundY + ev.y, ev.z, 0xea580c, 22, 1.5, -6, 0.65);
-        this.spawnShockwave(ev.x, groundY, ev.z, 0xdc2626, 7.5, 0.5);
-        this.spawnPuffs(ev.x, groundY + 0.5, ev.z, 0x1c1917, 8, 1.6, 1.8, 0.6, 1.8, 0.6, 0.66);
+        this.spawnSparks(ev.x, groundY + ev.y, ev.z, pMain, 18, 1.5, -6, 0.65);
+        this.spawnShockwave(ev.x, groundY, ev.z, pSec, 7.5, 0.5);
+        this.spawnPuffs(ev.x, groundY + 0.5, ev.z, pSmoke, 6, 1.6, 1.8, 0.54, 1.65, 0.55, 0.58);
         this.delayedTasks.push({
           delay: 0.88,
           run: () => {
             const apexY = groundY + 9.2;
-            this.spawnCoreFlash(ev.x, apexY, ev.z, 0xfbbf24, 2.4, 0.2);
-            this.spawnShockwave(ev.x, apexY, ev.z, 0xea580c, 6.5, 0.45, Math.PI * 0.5);
-            this.spawnPuffs(ev.x, apexY, ev.z, 0x1c1917, 9, 1.8, 1.4, 0.7, 2.3, 0.65, 0.68);
-            this.spawnSparks(ev.x, apexY, ev.z, 0xf97316, 20, 1.6, 12, 0.5);
+            this.spawnCoreFlash(ev.x, apexY, ev.z, pCore, 2.3, 0.2);
+            this.spawnShockwave(ev.x, apexY, ev.z, pMain, 6.5, 0.45, Math.PI * 0.5);
+            this.spawnPuffs(ev.x, apexY, ev.z, pSmoke, 6, 1.7, 1.4, 0.62, 2.0, 0.60, 0.60);
+            this.spawnSparks(ev.x, apexY, ev.z, pTrail, 16, 1.6, 12, 0.5);
           },
         });
       } else if (killerId === 'damen' || ev.koStyle === 'shatter') {
-        this.spawnShockwave(ev.x, groundY + 1.0, ev.z, 0xfef08a, 4.5, 0.25, Math.PI * 0.5);
+        this.spawnShockwave(ev.x, groundY + 1.0, ev.z, pCore, 4.5, 0.25, Math.PI * 0.5);
         this.delayedTasks.push({
           delay: 0.24,
           run: () => {
-            this.spawnCoreFlash(ev.x, groundY + 1.1, ev.z, 0xfef08a, 2.1, 0.16);
-            this.spawnShockwave(ev.x, groundY, ev.z, 0xf59e0b, 8.8, 0.52);
-            this.spawnPuffs(ev.x, groundY + 0.9, ev.z, 0x475569, 8, 1.5, 1.6, 0.5, 1.5, 0.55, 0.58);
-            this.spawnSparks(ev.x, groundY + 1.1, ev.z, 0xfef08a, 24, 1.5, 10, 0.45);
+            this.spawnCoreFlash(ev.x, groundY + 1.1, ev.z, pCore, 2.1, 0.16);
+            this.spawnShockwave(ev.x, groundY, ev.z, pMain, 8.8, 0.52);
+            this.spawnPuffs(ev.x, groundY + 0.9, ev.z, pSmoke, 5, 1.5, 1.6, 0.46, 1.45, 0.52, 0.52);
+            this.spawnSparks(ev.x, groundY + 1.1, ev.z, pTrail, 18, 1.5, 10, 0.45);
           },
         });
       } else if (killerId === 'khen' || ev.koStyle === 'dissolve') {
-        this.spawnShockwave(ev.x, groundY, ev.z, 0x7e22ce, 8.2, 0.55);
-        this.spawnPuffs(ev.x, groundY + 0.8, ev.z, 0x09090b, 14, 1.5, 2.2, 0.5, 1.9, 0.85, 0.74);
-        this.spawnSparks(ev.x, groundY + 1.0, ev.z, 0xa855f7, 18, 1.2, -3, 0.55);
+        this.spawnShockwave(ev.x, groundY, ev.z, pSec, 8.2, 0.55);
+        this.spawnPuffs(ev.x, groundY + 0.8, ev.z, pSmoke, 8, 1.5, 2.0, 0.46, 1.75, 0.72, 0.62);
+        this.spawnSparks(ev.x, groundY + 1.0, ev.z, pMain, 14, 1.2, -3, 0.55);
       } else if (killerId === 'jm') {
-        this.spawnPillar(ev.x, groundY, ev.z, 0xfef08a, 1.85, 0.85);
-        this.spawnShockwave(ev.x, groundY, ev.z, 0x06b6d4, 9.5, 0.58);
-        this.spawnLightningSpline(ev.x, groundY + 0.6, ev.z, ev.x, groundY + 8.5, ev.z, 0x38bdf8, 0.32, 0.35, 0.45);
-        this.spawnSparks(ev.x, groundY + 0.8, ev.z, 0xfef9c3, 24, 1.1, -5, 0.72);
+        this.spawnPillar(ev.x, groundY, ev.z, pMain, 1.85, 0.85);
+        this.spawnShockwave(ev.x, groundY, ev.z, pSec, 9.5, 0.58);
+        this.spawnLightningSpline(ev.x, groundY + 0.6, ev.z, ev.x, groundY + 8.5, ev.z, pTrail, 0.32, 0.35, 0.45);
+        this.spawnSparks(ev.x, groundY + 0.8, ev.z, pCore, 18, 1.1, -5, 0.72);
       } else {
-        this.spawnFunnel(ev.x, groundY, ev.z, 0x2dd4bf, 1.6, 0.4, 2.0, 0.55, 22);
-        this.spawnShockwave(ev.x, groundY, ev.z, 0x5eead4, 8.2, 0.5);
-        this.spawnPuffs(ev.x, groundY + 0.9, ev.z, 0xcbd5e1, 10, 1.6, 1.8, 0.45, 1.6, 0.65, 0.55);
-        this.spawnSparks(ev.x, groundY + 1.0, ev.z, 0x2dd4bf, 18, 1.3, 4, 0.48);
+        this.spawnFunnel(ev.x, groundY, ev.z, pMain, 1.6, 0.4, 2.0, 0.55, 22);
+        this.spawnShockwave(ev.x, groundY, ev.z, pTrail, 8.2, 0.5);
+        this.spawnPuffs(ev.x, groundY + 0.9, ev.z, pSmoke, 6, 1.6, 1.8, 0.42, 1.5, 0.58, 0.48);
+        this.spawnSparks(ev.x, groundY + 1.0, ev.z, pMain, 14, 1.3, 4, 0.48);
       }
       return;
     }
@@ -5335,20 +5757,20 @@ export class VFXManager {
     }
 
     if (ev.kind === 'awakeningPickup') {
-      this.spawnCoreFlash(ev.x, groundY + 1.4, ev.z, 0xfef9c3, 2.3, 0.22);
-      this.spawnShockwave(ev.x, groundY + 0.15, ev.z, ev.colorHex, 7.5, 0.52);
-      this.spawnPillar(ev.x, groundY, ev.z, ev.colorHex, 1.5, 0.75);
-      this.spawnSparks(ev.x, groundY + 1.4, ev.z, 0xfef08a, 16, 1.5, 4, 0.5);
+      this.spawnCoreFlash(ev.x, groundY + 1.4, ev.z, pCore, 2.3, 0.22);
+      this.spawnShockwave(ev.x, groundY + 0.15, ev.z, pBright, 7.5, 0.52);
+      this.spawnPillar(ev.x, groundY, ev.z, pBright, 1.5, 0.75);
+      this.spawnSparks(ev.x, groundY + 1.4, ev.z, pTrail, 14, 1.5, 4, 0.5);
       return;
     }
 
     if (ev.kind === 'awakeningTransform') {
-      this.spawnPointLightFlash(ev.x, groundY + 2.2, ev.z, ev.colorHex, 6.8, 0.48, 16);
-      this.spawnSpellSigil(ev.x, groundY, ev.z, ev.colorHex, 4.8, 1.05);
-      this.spawnPillar(ev.x, groundY, ev.z, ev.colorHex, 0.82, 0.78);
-      this.spawnShockwave(ev.x, groundY + 0.14, ev.z, ev.colorHex, 13.0, 0.82);
-      this.spawnShockwave(ev.x, groundY + 0.22, ev.z, 0xfef08a, 8.8, 0.58);
-      this.spawnShockwave(ev.x, groundY + 1.05, ev.z, ev.colorHex, 5.2, 0.42, -Math.PI * 0.5, true);
+      this.spawnPointLightFlash(ev.x, groundY + 2.2, ev.z, pBright, 6.8, 0.48, 16);
+      this.spawnSpellSigil(ev.x, groundY, ev.z, pBright, 4.8, 1.05, pCore);
+      this.spawnPillar(ev.x, groundY, ev.z, pBright, 0.82, 0.78);
+      this.spawnShockwave(ev.x, groundY + 0.14, ev.z, pBright, 13.0, 0.82);
+      this.spawnShockwave(ev.x, groundY + 0.22, ev.z, pSec, 8.8, 0.58);
+      this.spawnShockwave(ev.x, groundY + 1.05, ev.z, pCore, 5.2, 0.42, -Math.PI * 0.5, true);
       for (let i = 0; i < 8; i++) {
         const ang = (i / 8) * Math.PI * 2 + 0.15;
         const rInner = 1.05;
@@ -5360,17 +5782,17 @@ export class VFXManager {
           ev.x + Math.cos(ang + 0.24) * rOut,
           groundY + 5.8 + (i % 3) * 1.8,
           ev.z + Math.sin(ang + 0.24) * rOut,
-          i % 2 === 0 ? ev.colorHex : 0xfef08a,
+          i % 2 === 0 ? pBright : pTrail,
           0.22,
           0.35,
           0.44
         );
       }
-      this.spawnSparks(ev.x, groundY + 1.35, ev.z, ev.colorHex, 28, 2.2, 11, 0.75);
-      this.spawnSparks(ev.x, groundY + 1.1, ev.z, 0xfef08a, 18, 1.7, 8, 0.58);
-      this.spawnPuffs(ev.x, groundY + 0.2, ev.z, 0x1c1917, 6, 1.8, 1.3, 0.25, 1.7, 0.32, 0.52);
-      this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, ev.colorHex, 3, 2.3, 1.4);
-      this.spawnCracks(ev.x, groundY, ev.z, ev.colorHex, 8, 2.8, 1.4);
+      this.spawnSparks(ev.x, groundY + 1.35, ev.z, pBright, 20, 2.2, 11, 0.75);
+      this.spawnSparks(ev.x, groundY + 1.1, ev.z, pCore, 14, 1.7, 8, 0.58);
+      this.spawnPuffs(ev.x, groundY + 0.2, ev.z, pSmoke, 5, 1.8, 1.3, 0.25, 1.6, 0.32, 0.48);
+      this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, pBright, 3, 2.3, 1.4);
+      this.spawnCracks(ev.x, groundY, ev.z, pSec, 8, 2.8, 1.4);
       return;
     }
 
@@ -5381,20 +5803,22 @@ export class VFXManager {
     }
 
     if (ev.kind === 'awakeningClashEnd') {
-      this.spawnPointLightFlash(ev.x, groundY + 1.6, ev.z, 0xf59e0b, 7.2, 0.42, 18);
-      this.spawnCoreFlash(ev.x, groundY + 1.4, ev.z, 0xfef08a, 2.0, 0.16);
-      this.spawnShockwave(ev.x, groundY + 0.2, ev.z, 0xf59e0b, 15.0, 0.72);
-      this.spawnShockwave(ev.x, groundY + 0.25, ev.z, ev.colorHex, 11.0, 0.6);
-      this.spawnSparks(ev.x, groundY + 1.5, ev.z, 0xfef08a, 20, 1.8, 10, 0.62);
-      this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, 0xf59e0b, 4, 2.5, 1.3);
-      this.spawnCracks(ev.x, groundY, ev.z, 0xf59e0b, 8, 2.8, 1.25);
+      this.spawnPointLightFlash(ev.x, groundY + 1.6, ev.z, pBright, 7.2, 0.42, 18);
+      this.spawnCoreFlash(ev.x, groundY + 1.4, ev.z, pCore, 2.0, 0.16);
+      this.spawnShockwave(ev.x, groundY + 0.2, ev.z, pBright, 15.0, 0.72);
+      this.spawnShockwave(ev.x, groundY + 0.25, ev.z, pSec, 11.0, 0.6);
+      this.spawnSparks(ev.x, groundY + 1.5, ev.z, pTrail, 18, 1.8, 10, 0.62);
+      this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, pBright, 4, 2.5, 1.3);
+      this.spawnCracks(ev.x, groundY, ev.z, pSec, 8, 2.8, 1.25);
       return;
     }
 
     if (ev.kind === 'lightning') {
-      this.spawnPointLightFlash(ev.x, groundY + 1.4, ev.z, 0x38bdf8, 6.8, 0.28, 15);
-      // Multi-segment jagged procedural lightning spline + secondary fork (zero straight sky cylinders)
-      this.spawnLightningSpline(ev.x, groundY + 16.5, ev.z, ev.x, groundY + 0.15, ev.z, 0xe0f2fe, 0.62, 0.28, 0.50);
+      const lMain = ev.fighterId ? pBright : 0x38bdf8;
+      const lCore = ev.fighterId ? pCore : 0xe0f2fe;
+      const lSec = ev.fighterId ? pSec : 0x22d3ee;
+      this.spawnPointLightFlash(ev.x, groundY + 1.4, ev.z, lMain, 6.8, 0.28, 15);
+      this.spawnLightningSpline(ev.x, groundY + 16.5, ev.z, ev.x, groundY + 0.15, ev.z, lCore, 0.62, 0.28, 0.50);
       this.spawnLightningSpline(
         ev.x + 1.2,
         groundY + 11.0,
@@ -5402,51 +5826,51 @@ export class VFXManager {
         ev.x + (Math.random() - 0.5) * 3.8,
         groundY + 0.15,
         ev.z + (Math.random() - 0.5) * 3.8,
-        0x38bdf8,
+        lMain,
         0.34,
         0.24,
         0.38
       );
-      this.spawnCoreFlash(ev.x, groundY + 0.8, ev.z, 0xfef9c3, 2.2, 0.18);
-      this.spawnShockwave(ev.x, groundY + 0.1, ev.z, 0x22d3ee, ev.radius ?? 5.0, 0.45);
-      this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, 0x38bdf8, 2, 1.7, 1.0);
-      this.spawnCracks(ev.x, groundY, ev.z, 0x38bdf8, 5, 1.5, 0.9);
-      this.spawnPuffs(ev.x, groundY + 0.45, ev.z, 0x334155, 6, 1.2, 1.5, 0.4, 1.3, 0.48, 0.55);
-      this.spawnSparks(ev.x, groundY + 0.8, ev.z, 0x7dd3fc, 14, 1.5, 12, 0.42);
+      this.spawnCoreFlash(ev.x, groundY + 0.8, ev.z, lCore, 2.2, 0.18);
+      this.spawnShockwave(ev.x, groundY + 0.1, ev.z, lSec, ev.radius ?? 5.0, 0.45);
+      this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, lMain, 2, 1.7, 1.0);
+      this.spawnCracks(ev.x, groundY, ev.z, lMain, 5, 1.5, 0.9);
+      this.spawnPuffs(ev.x, groundY + 0.45, ev.z, pSmoke, 4, 1.2, 1.5, 0.36, 1.2, 0.44, 0.48);
+      this.spawnSparks(ev.x, groundY + 0.8, ev.z, lMain, 12, 1.5, 12, 0.42);
       return;
     }
 
     if (ev.kind === 'silence') {
-      this.spawnMarkGlyph(ev.x, groundY + 1.1, ev.z);
-      this.spawnShockwave(ev.x, groundY + 0.8, ev.z, 0x7e22ce, 3.8, 0.36, -Math.PI * 0.5, true);
-      this.spawnPuffs(ev.x, groundY + 0.9, ev.z, 0x09090b, 5, 1.0, 1.2, 0.35, 1.1, 0.45, 0.62);
-      this.spawnSparks(ev.x, groundY + 1.1, ev.z, 0xddd6fe, 10, 1.1, 4, 0.4);
+      this.spawnMarkGlyph(ev.x, groundY + 1.1, ev.z, pCore);
+      this.spawnShockwave(ev.x, groundY + 0.8, ev.z, pSec, 3.8, 0.36, -Math.PI * 0.5, true);
+      this.spawnPuffs(ev.x, groundY + 0.9, ev.z, pSmoke, 4, 1.0, 1.2, 0.32, 1.0, 0.42, 0.52);
+      this.spawnSparks(ev.x, groundY + 1.1, ev.z, pCore, 9, 1.1, 4, 0.4);
       return;
     }
 
     if (ev.kind === 'cometGrab') {
-      this.spawnPointLightFlash(ev.x, groundY + 1.2, ev.z, 0xdc2626, 6.2, 0.28, 14);
-      this.spawnCoreFlash(ev.x, groundY + 1.0, ev.z, 0xfbbf24, 2.4, 0.18);
-      this.spawnPillar(ev.x, groundY, ev.z, 0xdc2626, 1.65, 0.55);
-      this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, 0xdc2626, 3, 2.0, 1.2);
-      this.spawnCracks(ev.x, groundY, ev.z, 0xea580c, 6, 2.0, 1.0);
-      this.spawnPuffs(ev.x, groundY + 0.45, ev.z, 0x1c1917, 9, 1.7, 2.2, 0.5, 1.8, 0.6, 0.68);
-      this.spawnRubbleBurst(ev.x, groundY, ev.z, ev.radius ?? 3.6, 0xdc2626);
+      this.spawnPointLightFlash(ev.x, groundY + 1.2, ev.z, pSec, 6.2, 0.28, 14);
+      this.spawnCoreFlash(ev.x, groundY + 1.0, ev.z, pCore, 2.3, 0.18);
+      this.spawnPillar(ev.x, groundY, ev.z, pSec, 1.65, 0.55);
+      this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, pSec, 3, 2.0, 1.2);
+      this.spawnCracks(ev.x, groundY, ev.z, pMain, 6, 2.0, 1.0);
+      this.spawnPuffs(ev.x, groundY + 0.45, ev.z, pSmoke, 6, 1.6, 2.0, 0.46, 1.65, 0.54, 0.58);
+      this.spawnRubbleBurst(ev.x, groundY, ev.z, ev.radius ?? 3.6, pSec, pMain, pCore);
       return;
     }
 
     if (ev.kind === 'omnislash') {
       const r = ev.radius ?? 6.5;
-      this.spawnPointLightFlash(ev.x, groundY + 1.4, ev.z, 0x7e22ce, 6.8, 0.35, 16);
-      this.spawnPillar(ev.x, groundY, ev.z, 0x7e22ce, 1.7, 0.65);
-      this.spawnShockwave(ev.x, groundY + 0.12, ev.z, 0xa855f7, r * 1.4, 0.58);
+      this.spawnPointLightFlash(ev.x, groundY + 1.4, ev.z, pSec, 6.8, 0.35, 16);
+      this.spawnPillar(ev.x, groundY, ev.z, pSec, 1.7, 0.65);
+      this.spawnShockwave(ev.x, groundY + 0.12, ev.z, pMain, r * 1.4, 0.58);
       for (let i = 0; i < 6; i++) {
         const ang = (i / 6) * Math.PI * 2 + 0.25;
         const ox = ev.x + Math.cos(ang) * (r * 0.35);
         const oz = ev.z + Math.sin(ang) * (r * 0.35);
-        this.spawnSlash(ox, groundY + 1.1 + (i % 2) * 0.4, oz, ang, i % 2 === 0 ? 0xa855f7 : 0x7e22ce, 2.2, Math.PI * 0.15, (i % 2 === 0 ? 1 : -1) * 26, (i % 2 === 0 ? 0.8 : -0.8));
+        this.spawnSlash(ox, groundY + 1.1 + (i % 2) * 0.4, oz, ang, i % 2 === 0 ? pMain : pSec, 2.2, Math.PI * 0.15, (i % 2 === 0 ? 1 : -1) * 26, (i % 2 === 0 ? 0.8 : -0.8), 0.26, pCore);
       }
-      this.spawnPuffs(ev.x, groundY + 0.8, ev.z, 0x09090b, 10, 2.3, 2.2, 0.6, 2.2, 0.68, 0.74);
+      this.spawnPuffs(ev.x, groundY + 0.8, ev.z, pSmoke, 6, 2.1, 2.0, 0.54, 2.0, 0.60, 0.62);
       return;
     }
 
@@ -5457,16 +5881,16 @@ export class VFXManager {
 
     if (ev.kind === 'domainCastStart') {
       const r = ev.radius ?? 14.0;
-      this.spawnCoreFlash(ev.x, groundY + 1.0, ev.z, ev.colorHex, 2.1, 0.2);
-      this.spawnShockwave(ev.x, groundY + 0.16, ev.z, ev.colorHex, r, 0.55);
-      this.spawnSparks(ev.x, groundY + 1.0, ev.z, ev.colorHex, 16, 1.4, 8, 0.42);
+      this.spawnCoreFlash(ev.x, groundY + 1.0, ev.z, pCore, 2.1, 0.2);
+      this.spawnShockwave(ev.x, groundY + 0.16, ev.z, pBright, r, 0.55);
+      this.spawnSparks(ev.x, groundY + 1.0, ev.z, pTrail, 14, 1.4, 8, 0.42);
       return;
     }
 
     if (ev.kind === 'domainCastCancel') {
       this.spawnCoreFlash(ev.x, groundY + 1.2, ev.z, 0xdc2626, 2.4, 0.2);
       this.spawnShockwave(ev.x, groundY + 0.2, ev.z, 0xdc2626, 7.2, 0.45);
-      this.spawnSparks(ev.x, groundY + 1.2, ev.z, 0xdc2626, 20, 1.5, 10, 0.45);
+      this.spawnSparks(ev.x, groundY + 1.2, ev.z, 0xdc2626, 16, 1.5, 10, 0.45);
       return;
     }
 
@@ -5478,33 +5902,33 @@ export class VFXManager {
         const dist = Math.max(0.1, Math.hypot(dx, dz));
         const ux = dx / dist;
         const uz = dz / dist;
-        this.spawnLightningSpline(ev.originX, og + 0.65, ev.originZ, ev.x, groundY + 0.65, ev.z, 0x06b6d4, 0.24, 0.28, 0.44);
-        this.spawnLightningSpline(ev.originX, og + 1.05, ev.originZ, ev.x, groundY + 1.05, ev.z, 0xfef08a, 0.16, 0.24, 0.4);
-        this.spawnCoreFlash(ev.originX, og + 0.85, ev.originZ, 0xfef08a, 1.45, 0.14);
+        this.spawnLightningSpline(ev.originX, og + 0.65, ev.originZ, ev.x, groundY + 0.65, ev.z, pSec, 0.24, 0.28, 0.44);
+        this.spawnLightningSpline(ev.originX, og + 1.05, ev.originZ, ev.x, groundY + 1.05, ev.z, pTrail, 0.16, 0.24, 0.4);
+        this.spawnCoreFlash(ev.originX, og + 0.85, ev.originZ, pCore, 1.45, 0.14);
         for (let g = 1; g <= 3; g++) {
           const frac = g / 4;
           const gx = ev.originX + dx * frac;
           const gz = ev.originZ + dz * frac;
           const gy = getMapTerrainHeight(mapId, gx, gz) + 0.85;
-          this.spawnGhost(gx, gy, gz, g % 2 === 0 ? 0xf59e0b : 0x06b6d4, -ux * 1.4, 0.1, -uz * 1.4, 0.28 - g * 0.04, 0.5);
+          this.spawnGhost(gx, gy, gz, g % 2 === 0 ? pMain : pSec, -ux * 1.4, 0.1, -uz * 1.4, 0.28 - g * 0.04, 0.48);
         }
       }
-      this.spawnCoreFlash(ev.x, groundY + 0.9, ev.z, 0xfef08a, 1.85, 0.16);
-      this.spawnShockTorus(ev.x, groundY + 0.55, ev.z, 0xf59e0b, 0.45, 3.4, 0.28);
-      this.spawnShockwave(ev.x, groundY + 0.18, ev.z, 0xfef08a, 3.2, 0.28);
-      this.spawnSparks(ev.x, groundY + 0.9, ev.z, 0x06b6d4, 8, 1.3, 6, 0.28);
+      this.spawnCoreFlash(ev.x, groundY + 0.9, ev.z, pCore, 1.85, 0.16);
+      this.spawnShockTorus(ev.x, groundY + 0.55, ev.z, pMain, 0.45, 3.4, 0.28);
+      this.spawnShockwave(ev.x, groundY + 0.18, ev.z, pTrail, 3.2, 0.28);
+      this.spawnSparks(ev.x, groundY + 0.9, ev.z, pSec, 8, 1.3, 6, 0.28);
       return;
     }
 
     if (ev.kind === 'jmLaserDetonate') {
       const r = ev.radius ?? 3.6;
-      this.spawnPointLightFlash(ev.x, groundY + 1.2, ev.z, 0xf59e0b, 6.8, 0.3, 15);
-      this.spawnCoreFlash(ev.x, groundY + 0.9, ev.z, 0xfef9c3, 2.1, 0.18);
-      this.spawnShockwave(ev.x, groundY + 0.22, ev.z, 0x06b6d4, r * 1.35, 0.44);
-      this.spawnShockwave(ev.x, groundY + 0.3, ev.z, 0xf59e0b, r, 0.34);
-      this.spawnLightningSpline(ev.x, groundY + 0.4, ev.z, ev.x + (Math.random() - 0.5) * 2.4, groundY + 3.6, ev.z + (Math.random() - 0.5) * 2.4, 0x38bdf8, 0.22, 0.24, 0.42);
-      this.spawnSparks(ev.x, groundY + 0.8, ev.z, 0xfef08a, 18, 1.6, 10, 0.42);
-      this.spawnSparks(ev.x, groundY + 0.6, ev.z, 0x06b6d4, 14, 1.4, 8, 0.36);
+      this.spawnPointLightFlash(ev.x, groundY + 1.2, ev.z, pMain, 6.8, 0.3, 15);
+      this.spawnCoreFlash(ev.x, groundY + 0.9, ev.z, pCore, 2.1, 0.18);
+      this.spawnShockwave(ev.x, groundY + 0.22, ev.z, pSec, r * 1.35, 0.44);
+      this.spawnShockwave(ev.x, groundY + 0.3, ev.z, pMain, r, 0.34);
+      this.spawnLightningSpline(ev.x, groundY + 0.4, ev.z, ev.x + (Math.random() - 0.5) * 2.4, groundY + 3.6, ev.z + (Math.random() - 0.5) * 2.4, pSec, 0.22, 0.24, 0.42);
+      this.spawnSparks(ev.x, groundY + 0.8, ev.z, pTrail, 14, 1.6, 10, 0.42);
+      this.spawnSparks(ev.x, groundY + 0.6, ev.z, pSec, 11, 1.4, 8, 0.36);
       return;
     }
 
@@ -5518,41 +5942,47 @@ export class VFXManager {
       slot.age = 0;
       slot.duration = 0.24;
       slot.exploded = false;
+      slot.primaryHex = pMain;
+      slot.secondaryHex = pSec;
+      slot.coreHex = pCore;
+      slot.smokeHex = pSmoke;
+      slot.fist.material.color.setHex(pMain);
+      slot.fist.material.emissive.setHex(pSec);
+      slot.aura.material.color.setHex(pTrail);
       slot.group.visible = true;
       slot.group.position.set(ev.x, slot.startY, ev.z);
       slot.group.scale.setScalar(Math.max(0.85, r * 0.36));
       slot.fist.material.opacity = 0.96;
       slot.aura.material.opacity = clampAdditiveOpacity(0.64);
-      this.spawnTracer(ev.x, groundY + 20.0, ev.z, ev.x, groundY + 0.3, ev.z, 0xea580c, 1.85, 0.28);
+      this.spawnTracer(ev.x, groundY + 20.0, ev.z, ev.x, groundY + 0.3, ev.z, pTrail, 1.65, 0.28);
       return;
     }
 
     if (ev.kind === 'domainStart' || ev.kind === 'domainClashWin') {
       const r = ev.radius ?? 14.0;
-      this.spawnPointLightFlash(ev.x, groundY + 2.2, ev.z, ev.colorHex, 8.2, 0.46, 20);
-      this.spawnCoreFlash(ev.x, groundY + 1.4, ev.z, 0xfef9c3, 2.7, 0.22);
-      this.spawnShockwave(ev.x, groundY + 0.16, ev.z, ev.colorHex, r, 0.72);
-      this.spawnShockwave(ev.x, groundY + 0.22, ev.z, 0xf59e0b, r * 0.65, 0.52);
-      this.spawnPillar(ev.x, groundY, ev.z, ev.colorHex, 2.4, 0.78);
-      this.spawnPuffs(ev.x, groundY + 0.8, ev.z, 0x1c1917, 8, 2.2, 2.4, 0.6, 2.0, 0.65, 0.62);
-      this.spawnSparks(ev.x, groundY + 1.5, ev.z, ev.colorHex, 24, 1.8, 12, 0.65);
+      this.spawnPointLightFlash(ev.x, groundY + 2.2, ev.z, pBright, 8.2, 0.46, 20);
+      this.spawnCoreFlash(ev.x, groundY + 1.4, ev.z, pCore, 2.6, 0.22);
+      this.spawnShockwave(ev.x, groundY + 0.16, ev.z, pBright, r, 0.72);
+      this.spawnShockwave(ev.x, groundY + 0.22, ev.z, pSec, r * 0.65, 0.52);
+      this.spawnPillar(ev.x, groundY, ev.z, pBright, 2.2, 0.78);
+      this.spawnPuffs(ev.x, groundY + 0.8, ev.z, pSmoke, 6, 2.0, 2.2, 0.52, 1.85, 0.60, 0.54);
+      this.spawnSparks(ev.x, groundY + 1.5, ev.z, pTrail, 20, 1.8, 12, 0.65);
       return;
     }
 
     if (ev.kind === 'domainClashStart') {
       this.spawnPointLightFlash(ev.x, groundY + 1.8, ev.z, 0xf59e0b, 7.6, 0.38, 18);
       this.spawnShockwave(ev.x, groundY + 0.2, ev.z, 0xf59e0b, 11.0, 0.5);
-      this.spawnSparks(ev.x, groundY + 1.4, ev.z, 0xfef08a, 18, 1.5, 10, 0.45);
+      this.spawnSparks(ev.x, groundY + 1.4, ev.z, 0xfef08a, 16, 1.5, 10, 0.45);
       return;
     }
 
     if (ev.kind === 'domainJackpot') {
-      const isAsc = ev.skinId === 'ascended';
-      this.spawnPointLightFlash(ev.x, groundY + 1.8, ev.z, isAsc ? 0x94a3b8 : 0xf59e0b, 7.2, 0.34, 15);
-      this.spawnShockwave(ev.x, groundY + 0.2, ev.z, isAsc ? 0x18181b : 0xf59e0b, 7.5, 0.48);
-      this.spawnMarkGlyph(ev.x, groundY + 1.3, ev.z);
-      this.spawnPuffs(ev.x, groundY + 0.9, ev.z, isAsc ? 0x09090b : 0x475569, 6, 1.4, 1.5, 0.45, 1.4, 0.48, 0.52);
-      this.spawnSparks(ev.x, groundY + 1.2, ev.z, isAsc ? 0xcbd5e1 : 0xfef08a, 20, 1.4, 9, 0.52);
+      this.spawnPointLightFlash(ev.x, groundY + 1.8, ev.z, pBright, 7.2, 0.34, 15);
+      this.spawnShockwave(ev.x, groundY + 0.2, ev.z, pal.isDarkCore ? pSec : pMain, 7.5, 0.48);
+      this.spawnMarkGlyph(ev.x, groundY + 1.3, ev.z, pCore);
+      this.spawnPuffs(ev.x, groundY + 0.9, ev.z, pSmoke, 4, 1.4, 1.5, 0.40, 1.35, 0.45, 0.48);
+      this.spawnSparks(ev.x, groundY + 1.2, ev.z, pCore, 16, 1.4, 9, 0.52);
       return;
     }
 
@@ -5565,45 +5995,45 @@ export class VFXManager {
     if (ev.kind === 'turretPlant') {
       const r = ev.radius ?? 3.6;
       const wy = Math.max(groundY, ev.y);
-      this.spawnPointLightFlash(ev.x, wy + 1.2, ev.z, ev.colorHex, 7.2, 0.35, 16);
-      this.spawnCoreFlash(ev.x, wy + 0.8, ev.z, 0xfef9c3, 2.0, 0.18);
-      this.spawnSpellSigil(ev.x, groundY, ev.z, ev.colorHex, r, 0.85);
-      this.spawnShockwave(ev.x, wy + 0.12, ev.z, ev.colorHex, r * 1.35, 0.52);
+      this.spawnPointLightFlash(ev.x, wy + 1.2, ev.z, pBright, 7.2, 0.35, 16);
+      this.spawnCoreFlash(ev.x, wy + 0.8, ev.z, pCore, 2.0, 0.18);
+      this.spawnSpellSigil(ev.x, groundY, ev.z, pBright, r, 0.85, pCore);
+      this.spawnShockwave(ev.x, wy + 0.12, ev.z, pBright, r * 1.35, 0.52);
       if (ev.fighterId === 'marjohn') {
-        this.spawnFunnel(ev.x, groundY, ev.z, 0x38bdf8, 1.35, 3.8, 2.5, 0.55, 24);
-        this.spawnVortexDebris(ev.x, groundY + 0.4, ev.z, 3.6, 0x38bdf8, 16);
-        this.spawnPuffs(ev.x, groundY + 0.6, ev.z, 0xcbd5e1, 6, 1.5, 1.6, 0.45, 1.4, 0.48, 0.52);
+        this.spawnFunnel(ev.x, groundY, ev.z, pMain, 1.35, 3.8, 2.5, 0.55, 24);
+        this.spawnVortexDebris(ev.x, groundY + 0.4, ev.z, 3.6, pMain, 14);
+        this.spawnPuffs(ev.x, groundY + 0.6, ev.z, pSmoke, 4, 1.5, 1.6, 0.40, 1.3, 0.44, 0.48);
       } else if (ev.fighterId === 'prime') {
-        this.spawnPillar(ev.x, groundY, ev.z, 0xf97316, 1.85, 0.68);
-        this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, 0xdc2626, 4, 2.8, 1.5);
-        this.spawnCracks(ev.x, groundY, ev.z, 0xea580c, 8, 2.4, 1.15);
-        this.spawnRubbleBurst(ev.x, groundY, ev.z, r, 0xea580c);
-        this.spawnPuffs(ev.x, groundY + 0.6, ev.z, 0x1c1917, 10, 2.0, 2.6, 0.6, 2.2, 0.7, 0.72);
+        this.spawnPillar(ev.x, groundY, ev.z, pMain, 1.85, 0.68);
+        this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, pSec, 4, 2.8, 1.5);
+        this.spawnCracks(ev.x, groundY, ev.z, pMain, 8, 2.4, 1.15);
+        this.spawnRubbleBurst(ev.x, groundY, ev.z, r, pMain, pSec, pCore);
+        this.spawnPuffs(ev.x, groundY + 0.6, ev.z, pSmoke, 6, 1.9, 2.3, 0.52, 1.9, 0.62, 0.62);
       }
-      this.spawnSparks(ev.x, wy + 0.9, ev.z, ev.colorHex, 20, 1.5, 10, 0.46);
+      this.spawnSparks(ev.x, wy + 0.9, ev.z, pTrail, 16, 1.5, 10, 0.46);
       return;
     }
 
     if (ev.kind === 'asuraSlam') {
       const r = ev.radius ?? 4.6;
-      this.spawnPointLightFlash(ev.x, groundY + 1.0, ev.z, 0xf43f5e, 6.6, 0.28, 14);
-      this.spawnCoreFlash(ev.x, groundY + 0.6, ev.z, 0xfbbf24, 1.9, 0.16);
-      this.spawnShockwave(ev.x, groundY + 0.12, ev.z, 0xf43f5e, r * 1.2, 0.46);
-      this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, 0xea580c, 3, 2.1, 1.2);
-      this.spawnCracks(ev.x, groundY, ev.z, 0xf43f5e, 6, 1.8, 0.95);
-      this.spawnRubbleBurst(ev.x, groundY, ev.z, r * 0.75, 0xf43f5e);
-      this.spawnPuffs(ev.x, groundY + 0.45, ev.z, 0x1c1917, 8, 1.6, 2.0, 0.5, 1.8, 0.58, 0.68);
-      this.spawnSparks(ev.x, groundY + 0.8, ev.z, 0xf97316, 16, 1.5, 12, 0.4);
+      this.spawnPointLightFlash(ev.x, groundY + 1.0, ev.z, pMain, 6.6, 0.28, 14);
+      this.spawnCoreFlash(ev.x, groundY + 0.6, ev.z, pCore, 1.9, 0.16);
+      this.spawnShockwave(ev.x, groundY + 0.12, ev.z, pMain, r * 1.2, 0.46);
+      this.spawnDarkSpiderCracks(ev.x, groundY, ev.z, pMain, 3, 2.1, 1.2);
+      this.spawnCracks(ev.x, groundY, ev.z, pSec, 6, 1.8, 0.95);
+      this.spawnRubbleBurst(ev.x, groundY, ev.z, r * 0.75, pMain, pSec, pCore);
+      this.spawnPuffs(ev.x, groundY + 0.45, ev.z, pSmoke, 5, 1.6, 2.0, 0.46, 1.65, 0.54, 0.58);
+      this.spawnSparks(ev.x, groundY + 0.8, ev.z, pTrail, 14, 1.5, 12, 0.4);
       return;
     }
 
     if (ev.kind === 'cloneSpawn') {
-      this.spawnPointLightFlash(ev.x, groundY + 1.2, ev.z, 0xa855f7, 6.4, 0.3, 14);
-      this.spawnCoreFlash(ev.x, groundY + 1.0, ev.z, 0xddd6fe, 1.8, 0.16);
-      this.spawnSpellSigil(ev.x, groundY, ev.z, 0xa855f7, 2.8, 0.68);
-      this.spawnShockwave(ev.x, groundY + 0.14, ev.z, 0xa855f7, 4.2, 0.44);
-      this.spawnPuffs(ev.x, groundY + 0.8, ev.z, 0x09090b, 8, 1.5, 1.6, 0.45, 1.6, 0.55, 0.72);
-      this.spawnSparks(ev.x, groundY + 1.0, ev.z, 0xa855f7, 16, 1.3, 6, 0.42);
+      this.spawnPointLightFlash(ev.x, groundY + 1.2, ev.z, pMain, 6.4, 0.3, 14);
+      this.spawnCoreFlash(ev.x, groundY + 1.0, ev.z, pCore, 1.8, 0.16);
+      this.spawnSpellSigil(ev.x, groundY, ev.z, pMain, 2.8, 0.68, pCore);
+      this.spawnShockwave(ev.x, groundY + 0.14, ev.z, pMain, 4.2, 0.44);
+      this.spawnPuffs(ev.x, groundY + 0.8, ev.z, pSmoke, 5, 1.5, 1.6, 0.40, 1.45, 0.50, 0.60);
+      this.spawnSparks(ev.x, groundY + 1.0, ev.z, pTrail, 14, 1.3, 6, 0.42);
       return;
     }
 
@@ -5611,27 +6041,27 @@ export class VFXManager {
       if (ev.originX !== undefined && ev.originZ !== undefined) {
         const og = getMapTerrainHeight(mapId, ev.originX, ev.originZ);
         const oy = og + (ev.originY ?? 1.0);
-        this.spawnTether(ev.originX, oy, ev.originZ, ev.x, groundY + ev.y, ev.z, 0xa855f7, 0.35);
-        this.spawnLightningSpline(ev.originX, oy, ev.originZ, ev.x, groundY + ev.y, ev.z, 0xc084fc, 0.22, 0.3, 0.42);
-        this.spawnCoreFlash(ev.originX, oy, ev.originZ, 0xa855f7, 1.5, 0.14);
-        this.spawnShockwave(ev.originX, og + 0.14, ev.originZ, 0xa855f7, 3.4, 0.34);
-        this.spawnPuffs(ev.originX, oy, ev.originZ, 0x09090b, 6, 1.1, 1.2, 0.4, 1.3, 0.5, 0.68);
+        this.spawnTether(ev.originX, oy, ev.originZ, ev.x, groundY + ev.y, ev.z, pMain, 0.35);
+        this.spawnLightningSpline(ev.originX, oy, ev.originZ, ev.x, groundY + ev.y, ev.z, pTrail, 0.22, 0.3, 0.42);
+        this.spawnCoreFlash(ev.originX, oy, ev.originZ, pMain, 1.5, 0.14);
+        this.spawnShockwave(ev.originX, og + 0.14, ev.originZ, pMain, 3.4, 0.34);
+        this.spawnPuffs(ev.originX, oy, ev.originZ, pSmoke, 4, 1.1, 1.2, 0.36, 1.2, 0.46, 0.56);
       }
-      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, 0xddd6fe, 1.65, 0.15);
-      this.spawnShockwave(ev.x, groundY + 0.14, ev.z, 0xa855f7, 3.8, 0.36);
-      this.spawnPuffs(ev.x, groundY + ev.y, ev.z, 0x09090b, 6, 1.1, 1.2, 0.4, 1.3, 0.5, 0.68);
-      this.spawnSparks(ev.x, groundY + ev.y, ev.z, 0xe879f9, 14, 1.3, 6, 0.36);
+      this.spawnCoreFlash(ev.x, groundY + ev.y, ev.z, pCore, 1.65, 0.15);
+      this.spawnShockwave(ev.x, groundY + 0.14, ev.z, pMain, 3.8, 0.36);
+      this.spawnPuffs(ev.x, groundY + ev.y, ev.z, pSmoke, 4, 1.1, 1.2, 0.36, 1.2, 0.46, 0.56);
+      this.spawnSparks(ev.x, groundY + ev.y, ev.z, pTrail, 12, 1.3, 6, 0.36);
       return;
     }
 
     if (ev.kind === 'judgementSpearPulse') {
-      this.spawnPointLightFlash(ev.x, groundY + 1.4, ev.z, 0xfde047, 7.0, 0.32, 16);
-      this.spawnCoreFlash(ev.x, groundY + 0.9, ev.z, 0xfef9c3, 2.2, 0.24);
-      this.spawnSpellSigil(ev.x, groundY, ev.z, 0xfacc15, 4.6, 0.9);
-      this.spawnShockwave(ev.x, groundY + 0.16, ev.z, 0x38bdf8, 8.5, 0.95);
-      this.spawnShockTorus(ev.x, groundY + 0.42, ev.z, 0xfacc15, 0.55, 6.2, 0.78);
-      this.spawnLightningSpline(ev.x, groundY + 0.4, ev.z, ev.x, groundY + 6.8, ev.z, 0x38bdf8, 0.24, 0.28, 0.52);
-      this.spawnSparks(ev.x, groundY + 1.1, ev.z, 0x38bdf8, 18, 1.6, 6, 0.52);
+      this.spawnPointLightFlash(ev.x, groundY + 1.4, ev.z, pMain, 7.0, 0.32, 16);
+      this.spawnCoreFlash(ev.x, groundY + 0.9, ev.z, pCore, 2.2, 0.24);
+      this.spawnSpellSigil(ev.x, groundY, ev.z, pMain, 4.6, 0.9, pCore);
+      this.spawnShockwave(ev.x, groundY + 0.16, ev.z, pSec, 8.5, 0.95);
+      this.spawnShockTorus(ev.x, groundY + 0.42, ev.z, pMain, 0.55, 6.2, 0.78);
+      this.spawnLightningSpline(ev.x, groundY + 0.4, ev.z, ev.x, groundY + 6.8, ev.z, pSec, 0.24, 0.28, 0.52);
+      this.spawnSparks(ev.x, groundY + 1.1, ev.z, pTrail, 16, 1.6, 6, 0.52);
     }
   }
 
@@ -5660,25 +6090,25 @@ export class VFXManager {
         mr.group.visible = true;
         mr.group.position.set(sp.x, sGroundY + 0.29, sp.z);
         mr.group.scale.setScalar(sp.radius * (1 + Math.sin(elapsed * 14 + i) * 0.05));
-        mr.disc.material.opacity = clampAdditiveOpacity(0.24 + Math.sin(elapsed * 18 + i) * 0.08, true);
+        mr.disc.material.opacity = clampAdditiveOpacity(0.72 + Math.sin(elapsed * 18 + i) * 0.10, true);
       }
     }
 
     if (ev.kind === 'hazard' || ev.kind === 'volcano_eruption' || ev.kind === 'train_rush' || ev.kind === 'thunder_squall') {
-      this.eventOuterRing.material.opacity = 0.50;
+      this.eventOuterRing.material.opacity = 0.86;
       this.eventInnerDisc.material.opacity = clampAdditiveOpacity(
-        ev.telegraphRemaining > 0 ? 0.22 + Math.sin(elapsed * 20) * 0.08 : 0.14,
+        ev.telegraphRemaining > 0 ? 0.64 + Math.sin(elapsed * 20) * 0.12 : 0.58,
         true
       );
     } else if (ev.kind === 'sandstorm_collapse') {
-      this.eventOuterRing.material.opacity = 0.48;
-      this.eventInnerDisc.material.opacity = clampAdditiveOpacity(0.18 + Math.sin(elapsed * 10) * 0.06, true);
+      this.eventOuterRing.material.opacity = 0.84;
+      this.eventInnerDisc.material.opacity = clampAdditiveOpacity(0.62 + Math.sin(elapsed * 10) * 0.08, true);
     } else if (ev.kind === 'gravity') {
-      this.eventOuterRing.material.opacity = 0.34;
-      this.eventInnerDisc.material.opacity = 0.10;
+      this.eventOuterRing.material.opacity = 0.78;
+      this.eventInnerDisc.material.opacity = 0.56;
     } else {
-      this.eventOuterRing.material.opacity = 0.46;
-      this.eventInnerDisc.material.opacity = 0.15;
+      this.eventOuterRing.material.opacity = 0.84;
+      this.eventInnerDisc.material.opacity = 0.58;
     }
   }
 
@@ -5698,9 +6128,12 @@ export class VFXManager {
       const groundY = getMapTerrainHeight(mapId, z.x, z.z);
       const fade = z.permanent ? 1.0 : Math.min(1, z.remaining / 0.6);
       const pulse = 1 + Math.sin(elapsed * 7.5 + z.x) * 0.05;
+      const zPal = resolveEventSkinPalette(z.fighterId, z.skinId, z.colorHex);
+      const zRingHex = zPal.isDarkCore ? zPal.coreHex : zPal.primaryHex;
+      const zDiscHex = zPal.isDarkCore ? zPal.secondaryHex : zPal.primaryHex;
 
-      vis.ring.material.color.setHex(z.colorHex);
-      vis.disc.material.color.setHex(z.colorHex);
+      vis.ring.material.color.setHex(zRingHex);
+      vis.disc.material.color.setHex(zDiscHex);
       vis.extraRing.visible = false;
       vis.decoyMesh.visible = false;
       vis.tripwireMesh.visible = false;
@@ -5719,11 +6152,11 @@ export class VFXManager {
         vis.tripwireMesh.visible = true;
         vis.tripwireMesh.position.set(0, 0, 0);
         vis.tripwireMesh.lookAt(z.endX, my, z.endZ);
-        vis.tripwireMesh.scale.set(1.5, 1.5, len);
-        vis.tripwireMesh.material.color.setHex(z.colorHex);
-        vis.tripwireMesh.material.opacity = clampAdditiveOpacity(0.74 + Math.sin(elapsed * 18) * 0.08) * fade;
-        vis.ring.material.opacity = 0.76 * fade;
-        vis.disc.material.opacity = 0.72 * fade;
+        vis.tripwireMesh.scale.set(1.35, 1.35, len);
+        vis.tripwireMesh.material.color.setHex(zRingHex);
+        vis.tripwireMesh.material.opacity = clampAdditiveOpacity(0.86 + Math.sin(elapsed * 18) * 0.06) * fade;
+        vis.ring.material.opacity = 0.88 * fade;
+        vis.disc.material.opacity = 0.86 * fade;
       } else if (z.kind === 'solarTripwire') {
         const trapY = groundY + Math.max(0.28, z.y);
         vis.group.position.set(z.x, trapY, z.z);
@@ -5732,12 +6165,12 @@ export class VFXManager {
         vis.ring.scale.setScalar(z.radius * (1 + Math.sin(elapsed * 6.5) * 0.04));
         vis.disc.scale.setScalar(z.radius * 0.96);
         vis.extraRing.visible = true;
-        vis.extraRing.material.color.setHex(z.skinId === 'ascended' ? 0xcbd5e1 : 0xfef08a);
+        vis.extraRing.material.color.setHex(zPal.coreHex);
         vis.extraRing.rotation.z = elapsed * 4.2;
         vis.extraRing.scale.setScalar(z.radius * 0.78);
         vis.ring.material.opacity = 0.88;
-        vis.disc.material.opacity = 0.22 + Math.sin(elapsed * 7.5) * 0.05;
-        vis.extraRing.material.opacity = 0.72;
+        vis.disc.material.opacity = 0.62 + Math.sin(elapsed * 7.5) * 0.08;
+        vis.extraRing.material.opacity = 0.84;
       } else if (z.kind === 'voidDecoy') {
         vis.group.position.set(z.x, groundY + z.y + 0.28, z.z);
         vis.ring.position.set(0, 0, 0);
@@ -5745,11 +6178,12 @@ export class VFXManager {
         vis.ring.scale.setScalar(z.radius * 0.5 * pulse);
         vis.disc.scale.setScalar(z.radius * 0.5);
         vis.decoyMesh.visible = true;
+        vis.decoyMesh.material.color.setHex(zPal.secondaryHex);
         vis.decoyMesh.position.set(0, 0.85 + Math.sin(elapsed * 8) * 0.1, 0);
         vis.decoyMesh.rotation.y = elapsed * 4.0;
-        vis.decoyMesh.material.opacity = 0.82 * fade;
-        vis.ring.material.opacity = 0.72 * fade;
-        vis.disc.material.opacity = 0.28 * fade;
+        vis.decoyMesh.material.opacity = 0.90 * fade;
+        vis.ring.material.opacity = 0.86 * fade;
+        vis.disc.material.opacity = 0.64 * fade;
       } else {
         vis.group.position.set(z.x, groundY + z.y + 0.28, z.z);
         vis.ring.position.set(0, 0, 0);
@@ -5757,7 +6191,7 @@ export class VFXManager {
         vis.ring.scale.setScalar(z.radius * pulse);
         vis.disc.scale.setScalar(z.radius);
         vis.extraRing.visible = true;
-        vis.extraRing.material.color.setHex(0xfef9c3);
+        vis.extraRing.material.color.setHex(zPal.coreHex);
         const spinRate =
           z.kind === 'galeSnare'
             ? -5.0
@@ -5768,17 +6202,34 @@ export class VFXManager {
             : 3.2;
         vis.extraRing.rotation.z = elapsed * spinRate;
         vis.extraRing.scale.setScalar(z.radius * (0.48 + Math.sin(elapsed * 6) * 0.08));
-        vis.ring.material.opacity = (z.kind === 'cat5Typhoon' ? 0.62 : 0.56) * fade;
+        vis.ring.material.opacity = (z.kind === 'cat5Typhoon' ? 0.88 : z.kind === 'smokeCloud' ? 0.72 : 0.84) * fade;
         vis.disc.material.opacity =
           (z.kind === 'moltenFissure' || z.kind === 'magmaBranch'
-            ? 0.34
+            ? 0.66
             : z.kind === 'divineNova' || z.kind === 'icePillarNova'
-            ? 0.28
+            ? 0.62
             : z.kind === 'shadowRift' || z.kind === 'khenDomain'
-            ? 0.28
-            : 0.24) * fade;
+            ? 0.62
+            : z.kind === 'smokeCloud'
+            ? 0.54
+            : 0.58) * fade;
         vis.extraRing.material.opacity =
-          (z.kind === 'cat5Typhoon' || z.kind === 'maelstromTornado' ? 0.58 : 0.48) * fade;
+          (z.kind === 'cat5Typhoon' || z.kind === 'maelstromTornado' ? 0.86 : 0.82) * fade;
+        if (z.kind === 'smokeCloud' && Math.random() < 0.28) {
+          this.spawnPuffs(
+            z.x + (Math.random() - 0.5) * z.radius * 0.85,
+            groundY + 1.0 + Math.random() * 1.4,
+            z.z + (Math.random() - 0.5) * z.radius * 0.85,
+            0x475569,
+            1,
+            0.8,
+            1.7,
+            0.78,
+            1.8,
+            0.65,
+            0.55
+          );
+        }
       }
     }
   }
@@ -5799,8 +6250,8 @@ export class VFXManager {
     this.stormGroup.position.set(centerX, 0, centerZ);
     this.stormGroup.scale.set(radius, 1, radius);
     this.stormWall.rotation.y = elapsed * 0.45;
-    this.stormWall.material.opacity = 0.18 + Math.sin(elapsed * 7.5) * 0.04;
-    this.stormRing.material.opacity = 0.44 + Math.sin(elapsed * 12.0) * 0.06;
+    this.stormWall.material.opacity = 0.62 + Math.sin(elapsed * 7.5) * 0.08;
+    this.stormRing.material.opacity = 0.84 + Math.sin(elapsed * 12.0) * 0.06;
   }
 
   public syncChargingFireballs(actors: ArenaActorState[], mapId: MapId, elapsed: number): void {
@@ -5822,6 +6273,10 @@ export class VFXManager {
       const vis = this.chargingFireballPool[slotIdx++];
       vis.id = actor.playerId;
       vis.group.visible = true;
+      const pal = resolveSkinVfxPalette(actor.fighterId, actor.skinId);
+      vis.core.material.color.setHex(pal.coreHex);
+      vis.aura.material.color.setHex(pal.primaryHex);
+      vis.halo.material.color.setHex(pal.secondaryHex);
 
       const groundY = getMapTerrainHeight(mapId, actor.x, actor.z);
       vis.group.position.set(actor.x, groundY + actor.y + 2.55, actor.z);
@@ -5831,7 +6286,7 @@ export class VFXManager {
       vis.halo.rotation.x = elapsed * 6.5;
       vis.halo.rotation.y = elapsed * 4.5;
       if (Math.random() < 0.55) {
-        this.spawnSparks(actor.x, groundY + actor.y + 2.55, actor.z, 0xfef08a, 1, 0.7, -4, 0.25);
+        this.spawnSparks(actor.x, groundY + actor.y + 2.55, actor.z, pal.trailHex, 1, 0.7, -4, 0.25);
       }
     }
   }
@@ -5874,9 +6329,9 @@ export class VFXManager {
         vis.circleFill.scale.setScalar(Math.max(0.15, tel.radius * tel.progress));
         vis.circleRune.scale.setScalar(tel.radius * 0.88);
         vis.circleRune.rotation.z = elapsed * 2.8;
-        vis.circleBorder.material.opacity = clampAdditiveOpacity(0.48 * pulse, true);
-        vis.circleFill.material.opacity = clampAdditiveOpacity(0.18 + tel.progress * 0.18, true);
-        vis.circleRune.material.opacity = clampAdditiveOpacity(0.32 + tel.progress * 0.18, true);
+        vis.circleBorder.material.opacity = clampAdditiveOpacity(0.86 * pulse);
+        vis.circleFill.material.opacity = clampAdditiveOpacity(0.58 + tel.progress * 0.24, true);
+        vis.circleRune.material.opacity = clampAdditiveOpacity(0.74 + tel.progress * 0.16, true);
       } else if (tel.kind === 'line') {
         vis.group.rotation.set(0, yaw, 0);
         vis.lineBorder.visible = true;
@@ -5886,8 +6341,8 @@ export class VFXManager {
         const w = Math.max(1.2, tel.radius * 2);
         vis.lineBorder.scale.set(w, 1, tel.length);
         vis.lineFill.scale.set(w * 0.92, 1, Math.max(0.4, tel.length * tel.progress));
-        vis.lineBorder.material.opacity = 0.30 * pulse;
-        vis.lineFill.material.opacity = clampAdditiveOpacity(0.20 + tel.progress * 0.20, true);
+        vis.lineBorder.material.opacity = 0.86 * pulse;
+        vis.lineFill.material.opacity = clampAdditiveOpacity(0.60 + tel.progress * 0.24, true);
       } else {
         vis.group.rotation.set(0, yaw, 0);
         vis.coneBorder.visible = true;
@@ -5896,8 +6351,8 @@ export class VFXManager {
         vis.coneFill.material.color.setHex(tel.colorHex);
         vis.coneBorder.scale.setScalar(tel.length);
         vis.coneFill.scale.setScalar(Math.max(0.4, tel.length * tel.progress));
-        vis.coneBorder.material.opacity = 0.28 * pulse;
-        vis.coneFill.material.opacity = clampAdditiveOpacity(0.18 + tel.progress * 0.18, true);
+        vis.coneBorder.material.opacity = 0.86 * pulse;
+        vis.coneFill.material.opacity = clampAdditiveOpacity(0.58 + tel.progress * 0.24, true);
       }
     }
   }
@@ -5939,13 +6394,13 @@ export class VFXManager {
     const originSurfaceY = getSurfaceHeightAt(mapId, aim.originX, aim.originZ, arenaRadius, obstacles, aim.originY ?? 0);
     const aimSurfaceY = getSurfaceHeightAt(mapId, aim.aimX, aim.aimZ, arenaRadius, obstacles, aim.originY ?? 0);
 
-    // Subtle crisp terrain aim range hologram (~0.35 opacity)
+    // Bold crisp terrain aim range indicator
     if (aim.range > 0.5) {
       this.aimRangeRing.visible = true;
       this.aimRangeRing.position.set(aim.originX, originSurfaceY + 0.25, aim.originZ);
       this.aimRangeRing.scale.setScalar(aim.range);
       this.aimRangeRing.material.color.setHex(color);
-      this.aimRangeRing.material.opacity = aim.cancelled ? 0.24 : 0.35;
+      this.aimRangeRing.material.opacity = aim.cancelled ? 0.68 : 0.80;
     } else {
       this.aimRangeRing.visible = false;
     }
@@ -6035,10 +6490,10 @@ export class VFXManager {
       this.aimPointRing.material.color.setHex(color);
       this.aimPointInner.material.color.setHex(aim.cancelled ? 0xfda4af : 0xfef9c3);
       this.aimPointDisc.material.color.setHex(color);
-      this.aimPointRing.material.opacity = aim.cancelled ? 0.34 : 0.48;
-      this.aimPointDisc.material.opacity = aim.cancelled ? 0.10 : 0.22;
+      this.aimPointRing.material.opacity = aim.cancelled ? 0.78 : 0.88;
+      this.aimPointDisc.material.opacity = aim.cancelled ? 0.56 : 0.64;
 
-      drawRibbonPath(0, pathRes.groundPoints, aim.aimKind === 'arc' ? 0.42 : 0.32, aim.cancelled ? 0.16 : 0.34);
+      drawRibbonPath(0, pathRes.groundPoints, aim.aimKind === 'arc' ? 0.42 : 0.32, aim.cancelled ? 0.62 : 0.82);
 
       if (aim.aimKind === 'arc') {
         const dotCount = Math.min(pathRes.points.length, this.aimArcDots.length);
@@ -6050,7 +6505,7 @@ export class VFXManager {
           const dScale = 0.72 + Math.sin(elapsed * 8 + i * 0.6) * 0.16;
           dot.scale.setScalar(dScale);
           dot.material.color.setHex(i === dotCount - 1 ? 0xfef9c3 : color);
-          dot.material.opacity = aim.cancelled ? 0.24 : 0.46;
+          dot.material.opacity = aim.cancelled ? 0.68 : 0.88;
         }
       }
     } else if (aim.aimKind === 'line') {
@@ -6078,7 +6533,7 @@ export class VFXManager {
       this.aimLineOriginRing.scale.setScalar(1.35 * pulse);
       this.aimLineOriginRing.material.color.setHex(color);
 
-      drawRibbonPath(0, pathRes.groundPoints, Math.max(0.65, aim.radius * 2), aim.cancelled ? 0.16 : 0.35);
+      drawRibbonPath(0, pathRes.groundPoints, Math.max(0.65, aim.radius * 2), aim.cancelled ? 0.62 : 0.82);
 
       this.aimLineArrow.visible = true;
       const arrowDist = pathRes.blocked
@@ -6122,7 +6577,7 @@ export class VFXManager {
           segments: 8,
           obstacles,
         });
-        nextSeg = drawRibbonPath(nextSeg, pathRes.groundPoints, s === 1 ? 0.48 : 0.32, aim.cancelled ? 0.15 : 0.34);
+        nextSeg = drawRibbonPath(nextSeg, pathRes.groundPoints, s === 1 ? 0.48 : 0.32, aim.cancelled ? 0.62 : 0.82);
       }
       const rimPts: Array<{ x: number; y: number; z: number }> = [];
       for (let r = 0; r <= 6; r++) {
@@ -6132,7 +6587,7 @@ export class VFXManager {
         const ry = getSurfaceHeightAt(mapId, rx, rz, arenaRadius, obstacles, aim.originY ?? 0) + 0.28;
         rimPts.push({ x: rx, y: ry, z: rz });
       }
-      drawRibbonPath(nextSeg, rimPts, 0.38, aim.cancelled ? 0.16 : 0.42);
+      drawRibbonPath(nextSeg, rimPts, 0.38, aim.cancelled ? 0.64 : 0.86);
     }
   }
 
@@ -6148,38 +6603,38 @@ export class VFXManager {
     const r = cast.radius;
     const pulse = 1 + Math.sin(elapsed * 14) * 0.015;
 
-    const isAscDamenCast = cast.fighterId === 'damen' && cast.skinId === 'ascended';
-    const castPrimary = isAscDamenCast ? 0x18181b : cast.primaryHex;
-    const castSecondary = isAscDamenCast ? 0x09090b : cast.secondaryHex;
+    const cPal = resolveSkinVfxPalette(cast.fighterId, cast.skinId);
+    const castPrimary = cPal.primaryHex;
+    const castSecondary = cPal.secondaryHex;
     const ringHex =
       cast.phase === 'escape_window'
         ? 0x22d3ee
         : cast.phase === 'sealed_cancelable'
         ? 0xf43f5e
-        : isAscDamenCast
-        ? 0x94a3b8
+        : cPal.isDarkCore
+        ? cPal.coreHex
         : castPrimary;
 
     this.domainCastRing.scale.setScalar(r * pulse);
     this.domainCastRing.material.color.setHex(ringHex);
-    this.domainCastRing.material.opacity = cast.phase === 'escape_window' ? 0.44 : 0.50;
+    this.domainCastRing.material.opacity = cast.phase === 'escape_window' ? 0.84 : 0.88;
 
     this.domainCastDisc.scale.setScalar(r);
-    this.domainCastDisc.material.color.setHex(castSecondary);
-    this.domainCastDisc.material.opacity = cast.phase === 'building' ? 0.22 : 0.14;
+    this.domainCastDisc.material.color.setHex(cPal.domainFloorHex);
+    this.domainCastDisc.material.opacity = cast.phase === 'building' ? 0.32 : 0.26;
 
     this.domainCastSealRing.visible = cast.phase !== 'escape_window';
     this.domainCastSealRing.scale.setScalar(r * (0.45 + prog * 0.52));
     this.domainCastSealRing.rotation.z = elapsed * 3.4;
-    this.domainCastSealRing.material.color.setHex(isAscDamenCast ? 0xcbd5e1 : castPrimary);
-    this.domainCastSealRing.material.opacity = cast.phase === 'building' ? 0.46 : 0.38;
+    this.domainCastSealRing.material.color.setHex(cPal.isDarkCore ? cPal.coreHex : castSecondary);
+    this.domainCastSealRing.material.opacity = cast.phase === 'building' ? 0.78 : 0.72;
 
     if (cast.phase === 'building') {
       const buildProg = Math.max(0.08, (prog - 0.6) / 0.4);
       this.domainCastDome.visible = true;
       this.domainCastDome.scale.set(r, r * buildProg, r);
-      this.domainCastDome.material.color.setHex(castPrimary);
-      this.domainCastDome.material.opacity = Math.min(0.24, 0.09 + buildProg * 0.14);
+      this.domainCastDome.material.color.setHex(cPal.domainDomeHex);
+      this.domainCastDome.material.opacity = Math.min(0.30, 0.16 + buildProg * 0.14);
     } else {
       this.domainCastDome.visible = false;
     }
@@ -6204,57 +6659,26 @@ export class VFXManager {
     const fade = Math.min(1, domain.remaining / 0.8);
     const r = domain.radius;
 
-    const isAscDamenDom = domain.fighterId === 'damen' && domain.skinId === 'ascended';
+    const domPal = resolveSkinVfxPalette(domain.fighterId, domain.skinId);
+    const isAscDamenDom = domain.fighterId === 'damen' && domPal.isDarkCore;
     this.domainDome.visible = domain.fighterId !== 'prime' && domain.fighterId !== 'jm';
     this.domainDome.scale.setScalar(r);
-    this.domainDome.material.color.setHex(
-      domain.fighterId === 'khen'
-        ? 0x090414
-        : domain.fighterId === 'marjohn'
-        ? 0x082f49
-        : domain.fighterId === 'damen'
-        ? isAscDamenDom
-          ? 0x09090b
-          : 0x451a03
-        : 0x0f172a
-    );
-    this.domainDome.material.opacity = (domain.fighterId === 'khen' || isAscDamenDom ? 0.42 : 0.18) * fade;
+    this.domainDome.material.color.setHex(domPal.domainDomeHex);
+    this.domainDome.material.opacity = (domain.fighterId === 'khen' || isAscDamenDom ? 0.34 : 0.24) * fade;
 
     this.domainBarrierRing.scale.setScalar(r * (1 + Math.sin(elapsed * 6) * 0.01));
-    this.domainBarrierRing.material.color.setHex(
-      isAscDamenDom ? 0x94a3b8 : domain.fighterId === 'jm' ? 0xf59e0b : domain.primaryHex
-    );
-    this.domainBarrierRing.material.opacity = 0.48 * fade;
+    this.domainBarrierRing.material.color.setHex(domPal.isDarkCore ? domPal.coreHex : domPal.primaryHex);
+    this.domainBarrierRing.material.opacity = 0.88 * fade;
 
     this.domainFloorDisc.scale.setScalar(r);
-    this.domainFloorDisc.material.color.setHex(
-      domain.fighterId === 'khen'
-        ? 0x090314
-        : domain.fighterId === 'prime'
-        ? 0x450a0a
-        : domain.fighterId === 'damen'
-        ? isAscDamenDom
-          ? 0x09090b
-          : 0x291503
-        : domain.fighterId === 'marjohn'
-        ? 0x042f2e
-        : 0x0b1224
-    );
+    this.domainFloorDisc.material.color.setHex(domPal.domainFloorHex);
     this.domainFloorDisc.material.opacity =
-      (domain.fighterId === 'khen' || isAscDamenDom ? 0.56 : domain.fighterId === 'jm' ? 0.24 : 0.28) * fade;
+      (domain.fighterId === 'khen' || isAscDamenDom ? 0.42 : domain.fighterId === 'jm' ? 0.34 : 0.36) * fade;
 
     this.domainInnerRune.scale.setScalar(r * (domain.fighterId === 'damen' ? 0.78 : 0.58));
     this.domainInnerRune.rotation.z = elapsed * (domain.fighterId === 'damen' ? 2.8 : -1.8);
-    this.domainInnerRune.material.color.setHex(
-      domain.fighterId === 'damen'
-        ? isAscDamenDom
-          ? 0xcbd5e1
-          : 0xf59e0b
-        : domain.fighterId === 'jm'
-        ? 0x06b6d4
-        : domain.primaryHex
-    );
-    this.domainInnerRune.material.opacity = (domain.fighterId === 'jm' ? 0.30 : 0.42) * fade;
+    this.domainInnerRune.material.color.setHex(domPal.isDarkCore ? domPal.coreHex : domPal.secondaryHex);
+    this.domainInnerRune.material.opacity = (domain.fighterId === 'jm' ? 0.76 : 0.84) * fade;
 
     const showPillars = domain.fighterId === 'prime' || domain.fighterId === 'jm' || domain.fighterId === 'khen';
     for (let i = 0; i < this.domainPillars.length; i++) {
@@ -6264,8 +6688,8 @@ export class VFXManager {
         const ang = (i / this.domainPillars.length) * Math.PI * 2 + elapsed * (domain.fighterId === 'khen' ? 0.4 : 0.15);
         const dist = r * (domain.fighterId === 'prime' ? 0.85 : 0.78);
         pl.position.set(Math.cos(ang) * dist, 0, Math.sin(ang) * dist);
-        pl.material.color.setHex(domain.fighterId === 'prime' ? 0xdc2626 : domain.fighterId === 'jm' ? 0xfef08a : 0x7e22ce);
-        pl.material.opacity = 0.46 * fade;
+        pl.material.color.setHex(i % 2 === 0 ? domPal.secondaryHex : domPal.primaryHex);
+        pl.material.opacity = 0.84 * fade;
       }
 
       const gun = this.domainGuns[i];
@@ -6282,8 +6706,8 @@ export class VFXManager {
               ? 0x27272a
               : 0x09090b
             : domain.jackpotActive
-            ? 0xfef08a
-            : 0xd97706
+            ? domPal.coreHex
+            : domPal.secondaryHex
         );
         gun.material.emissive.setHex(
           isAscDamenDom
@@ -6291,8 +6715,8 @@ export class VFXManager {
               ? 0x64748b
               : 0x334155
             : domain.jackpotActive
-            ? 0xf59e0b
-            : 0x92400e
+            ? domPal.primaryHex
+            : domPal.secondaryHex
         );
         gun.material.opacity = 0.94 * fade;
       }
@@ -6305,6 +6729,12 @@ export class VFXManager {
         const c = domain.khenClones[i];
         const slot = this.khenClonePool[i];
         slot.group.visible = true;
+        slot.torso.material.color.setHex(domPal.smokeHex);
+        slot.head.material.color.setHex(domPal.smokeHex);
+        slot.visor.material.color.setHex(domPal.coreHex);
+        slot.leftArm.material.color.setHex(domPal.secondaryHex);
+        slot.rightArm.material.color.setHex(domPal.secondaryHex);
+        slot.auraRing.material.color.setHex(domPal.primaryHex);
         const cy = getMapTerrainHeight(mapId, c.x, c.z) + c.y;
         slot.group.position.set(c.x, cy, c.z);
         slot.group.rotation.y = c.rotY;
@@ -6337,7 +6767,7 @@ export class VFXManager {
       }
     }
 
-    // JM Permanent Floor Golden-Cyan Energy Web Lines (balanced crisp visibility)
+    // JM Permanent Floor Energy Web Lines (skin-matched & crisp)
     if (domain.fighterId === 'jm' && domain.jmWebLines && domain.jmWebLines.length > 0) {
       const maxLines = Math.min(domain.jmWebLines.length, this.jmWebLinePool.length);
       for (let i = 0; i < maxLines; i++) {
@@ -6355,8 +6785,10 @@ export class VFXManager {
         slot.group.position.set(mx, my, mz);
         slot.group.lookAt(line.x2, my, line.z2);
         slot.group.scale.set(1, 1, len);
-        slot.outer.material.opacity = 0.30 * flicker * fade;
-        slot.core.material.opacity = 0.50 * fade;
+        slot.outer.material.color.setHex(domPal.secondaryHex);
+        slot.core.material.color.setHex(domPal.primaryHex);
+        slot.outer.material.opacity = 0.78 * flicker * fade;
+        slot.core.material.opacity = 0.88 * fade;
       }
     }
   }
@@ -6373,12 +6805,12 @@ export class VFXManager {
     const pulse = 1 + Math.sin(elapsed * 5.5) * 0.03;
     this.kothOuterRing.scale.setScalar(zone.radius * pulse);
     this.kothOuterRing.material.color.setHex(hex);
-    this.kothOuterRing.material.opacity = 0.46;
+    this.kothOuterRing.material.opacity = 0.86;
     this.kothInnerDisc.scale.setScalar(zone.radius);
     this.kothInnerDisc.material.color.setHex(hex);
-    this.kothInnerDisc.material.opacity = 0.16 + Math.sin(elapsed * 4) * 0.04;
+    this.kothInnerDisc.material.opacity = 0.58 + Math.sin(elapsed * 4) * 0.06;
     this.kothBeacon.material.color.setHex(hex);
-    this.kothBeacon.material.opacity = 0.20 + Math.sin(elapsed * 6) * 0.05;
+    this.kothBeacon.material.opacity = 0.62 + Math.sin(elapsed * 6) * 0.08;
   }
 
   public syncPickups(pickups: ArenaPickup[], mapId: MapId, elapsed: number): void {
@@ -6422,13 +6854,13 @@ export class VFXManager {
       vis.orb.position.y = Math.sin(elapsed * 3.6 + pk.x) * 0.18;
       vis.orb.scale.setScalar((isStr ? 1.24 : 1.12) + Math.sin(elapsed * 5.2 + pk.z) * 0.1);
 
-      vis.ring.material.opacity = pk.active ? 0.46 : 0.16;
+      vis.ring.material.opacity = pk.active ? 0.86 : 0.56;
       vis.ring.scale.setScalar(1.15 + Math.sin(elapsed * 5 + i) * 0.12);
       vis.runeRing.visible = pk.active;
       vis.runeRing.rotation.z = -elapsed * 2.8;
-      vis.runeRing.material.opacity = 0.42;
+      vis.runeRing.material.opacity = 0.84;
       vis.beacon.visible = pk.active;
-      vis.beacon.material.opacity = clampAdditiveOpacity(0.24 + Math.sin(elapsed * 6.0 + pk.x) * 0.04, true);
+      vis.beacon.material.opacity = clampAdditiveOpacity(0.64 + Math.sin(elapsed * 6.0 + pk.x) * 0.08, true);
 
       vis.moteA.visible = pk.active;
       vis.moteB.visible = pk.active;
@@ -6482,14 +6914,94 @@ export class VFXManager {
       vis.crate.visible = dr.active;
       vis.crate.rotation.y = elapsed * 2.2 + i;
       vis.crate.position.y = Math.sin(elapsed * 3.1 + dr.z) * 0.16;
-      vis.ring.material.opacity = dr.active ? 0.46 : 0.16;
+      vis.ring.material.opacity = dr.active ? 0.86 : 0.56;
       vis.runeRing.visible = dr.active;
       vis.runeRing.rotation.z = elapsed * 2.4;
-      vis.runeRing.material.opacity = 0.42;
+      vis.runeRing.material.opacity = 0.84;
       vis.beacon.visible = dr.active;
-      vis.beacon.material.opacity = clampAdditiveOpacity(0.22 + Math.sin(elapsed * 4.5 + i) * 0.04, true);
+      vis.beacon.material.opacity = clampAdditiveOpacity(0.64 + Math.sin(elapsed * 4.5 + i) * 0.08, true);
       vis.badgeSprite.visible = dr.active;
       vis.badgeSprite.position.y = 1.52 + vis.crate.position.y * 0.5;
+    }
+  }
+
+  public syncSupplyChests(chests: SupplyChestState[] | undefined, mapId: MapId, elapsed: number): void {
+    for (const slot of this.supplyChestPool) {
+      slot.group.visible = false;
+      slot.id = null;
+    }
+    if (!chests || chests.length === 0) return;
+
+    let slotIdx = 0;
+    for (const ch of chests) {
+      if (ch.opened && ch.fadeTimer <= 0) continue;
+      if (slotIdx >= this.supplyChestPool.length) break;
+      const vis = this.supplyChestPool[slotIdx++];
+      vis.id = ch.id;
+      vis.group.visible = true;
+
+      const tierColor = ch.tier === 3 ? 0xfacc15 : ch.tier === 2 ? 0xf97316 : 0x38bdf8;
+      vis.base.material.emissive.setHex(tierColor);
+      vis.lid.material.color.setHex(tierColor);
+      vis.lid.material.emissive.setHex(tierColor);
+      vis.ring.material.color.setHex(tierColor);
+      vis.beacon.material.color.setHex(tierColor);
+
+      const badgeMat = vis.badgeSprite.material as THREE.SpriteMaterial;
+      const targetTex = this.chestBadgeTexs[ch.tier] ?? null;
+      if (badgeMat.map !== targetTex) {
+        badgeMat.map = targetTex;
+        badgeMat.needsUpdate = true;
+      }
+
+      const groundY = getMapTerrainHeight(mapId, ch.x, ch.z);
+      vis.group.position.set(ch.x, Math.max(groundY, ch.y - 0.42), ch.z);
+      vis.lidPivot.rotation.x = ch.opened ? -Math.PI * 0.58 : Math.sin(elapsed * 3.0) * 0.05;
+      vis.beacon.visible = !ch.opened;
+      vis.beacon.material.opacity = clampAdditiveOpacity(0.58 + Math.sin(elapsed * 4.2 + slotIdx) * 0.08, true);
+      vis.badgeSprite.visible = !ch.opened;
+      vis.badgeSprite.position.y = 1.75 + Math.sin(elapsed * 2.8 + ch.x) * 0.06;
+    }
+  }
+
+  public syncGunDrops(drops: GunPickupDropState[] | undefined, mapId: MapId, elapsed: number): void {
+    for (const slot of this.gunDropPool) {
+      slot.group.visible = false;
+      slot.id = null;
+    }
+    if (!drops || drops.length === 0) return;
+
+    let slotIdx = 0;
+    for (const gd of drops) {
+      if (!gd.active) continue;
+      if (slotIdx >= this.gunDropPool.length) break;
+      const vis = this.gunDropPool[slotIdx++];
+      vis.id = gd.id;
+      vis.group.visible = true;
+
+      vis.body.material.color.setHex(gd.colorHex);
+      vis.body.material.emissive.setHex(gd.colorHex);
+      vis.ring.material.color.setHex(gd.colorHex);
+      vis.beacon.material.color.setHex(gd.colorHex);
+
+      const badgeMat = vis.badgeSprite.material as THREE.SpriteMaterial;
+      const targetTex = this.gunBadgeTexs[gd.gunId] ?? null;
+      if (badgeMat.map !== targetTex) {
+        badgeMat.map = targetTex;
+        badgeMat.needsUpdate = true;
+      }
+
+      const groundY = getMapTerrainHeight(mapId, gd.x, gd.z);
+      const bobY = Math.sin(elapsed * 3.4 + gd.x) * 0.16;
+      vis.group.position.set(gd.x, Math.max(groundY + 0.35, gd.y - 0.2), gd.z);
+      vis.body.position.y = 0.52 + bobY;
+      vis.barrel.position.y = 0.56 + bobY;
+      vis.body.rotation.y = elapsed * 2.4 + slotIdx;
+      vis.barrel.position.x = Math.sin(vis.body.rotation.y) * 0.45;
+      vis.barrel.position.z = Math.cos(vis.body.rotation.y) * 0.45;
+      vis.barrel.rotation.y = vis.body.rotation.y;
+      vis.beacon.material.opacity = clampAdditiveOpacity(0.52 + Math.sin(elapsed * 4.5 + slotIdx) * 0.08, true);
+      vis.badgeSprite.position.y = 1.52 + bobY * 0.5;
     }
   }
 
@@ -6549,7 +7061,13 @@ export class VFXManager {
           ? this.windBladeGeo
           : p.kind === 'solarRailgun'
           ? this.solarRailgunGeo
-          : p.kind === 'magnum'
+          : p.kind === 'sniperBeam'
+          ? this.jmBeamGeo
+          : p.kind === 'magnum' ||
+            p.kind === 'gunBullet' ||
+            p.kind === 'pellet' ||
+            p.kind === 'rifleRound' ||
+            p.kind === 'minigunRound'
           ? this.magnumGeo
           : this.bulletGeo;
 
@@ -6586,39 +7104,32 @@ export class VFXManager {
 
       const boosted = Boolean(p.isComboLink || p.isOverdrive || p.isHoming);
       const isRicochet = Boolean(p.isDomainRicochet);
-      const isAscDamenProj =
-        p.skinId === 'ascended' && (p.kind === 'bullet' || p.kind === 'magnum' || p.kind === 'solarRailgun');
+      const pPal = resolveEventSkinPalette(p.fighterId, p.skinId, p.colorHex);
       const resolvedColor =
         isRicochet
-          ? isAscDamenProj
-            ? 0x09090b
-            : 0xfde047
-          : p.kind === 'crescent' && boosted
-          ? 0xa855f7
-          : p.kind === 'windBlade'
-          ? 0x2dd4bf
-          : p.kind === 'solarRailgun'
-          ? isAscDamenProj
-            ? 0x09090b
-            : 0xf59e0b
+          ? pPal.isDarkCore
+            ? pPal.primaryHex
+            : pPal.trailHex
           : p.kind === 'tornadoVortex' || (p.kind === 'tornado' && p.isHoming)
           ? p.homingLocked
-            ? 0x67e8f9
-            : 0x38bdf8
-          : p.kind === 'solarFireball'
-          ? 0xea580c
+            ? pPal.coreHex
+            : pPal.trailHex
+          : p.kind === 'jmBeam' || p.kind === 'crescent'
+          ? boosted
+            ? pPal.primaryHex
+            : pPal.secondaryHex
           : p.kind === 'magmaBoulder'
-          ? 0xf97316
-          : p.kind === 'jmBeam'
-          ? 0x06b6d4
-          : p.colorHex;
+          ? pPal.trailHex
+          : pPal.isDarkCore
+          ? pPal.primaryHex
+          : pPal.primaryHex;
 
       mesh.material.color.setHex(resolvedColor);
-      mesh.material.opacity = isRicochet ? 1.0 : clampAdditiveOpacity(isTornado ? 0.72 : 0.80);
+      mesh.material.opacity = isRicochet ? 0.94 : clampAdditiveOpacity(isTornado ? 0.84 : 0.88);
       core.material.color.setHex(
-        isAscDamenProj ? 0xcbd5e1 : isRicochet ? 0xffffff : isTornado ? 0x5eead4 : 0xfef9c3
+        isRicochet ? pPal.coreHex : isTornado ? pPal.coreHex : pPal.coreHex
       );
-      core.material.opacity = isRicochet ? 1.0 : isTornado ? 0.82 : 0.84;
+      core.material.opacity = isRicochet ? 0.94 : isTornado ? 0.88 : 0.90;
 
       mesh.rotation.set(0, 0, 0);
       mesh.scale.setScalar(1);
@@ -6641,18 +7152,18 @@ export class VFXManager {
         mesh.scale.setScalar(1.25 + Math.sin(this.elapsedTime * 30) * 0.1);
         core.visible = true;
         core.scale.setScalar(0.32);
-        if (Math.random() < 0.48) {
-          this.spawnPuffs(p.x, py, p.z, 0x1c1917, 1, 0.9, 1.8, 0.65, 1.8, 0.34, 0.72);
-          this.spawnSparks(p.x, py, p.z, 0xfbbf24, 1, 0.9, 6, 0.26);
+        if (Math.random() < 0.45) {
+          this.spawnPuffs(p.x, py, p.z, pPal.smokeHex, 1, 0.9, 1.8, 0.58, 1.6, 0.34, 0.60);
+          this.spawnSparks(p.x, py, p.z, pPal.trailHex, 1, 0.9, 6, 0.26);
         }
       } else if (p.kind === 'magmaBoulder') {
         mesh.rotation.set(this.elapsedTime * 7.5, p.rotY + this.elapsedTime * 5.2, 0);
         mesh.scale.setScalar(1.2 + Math.sin(this.elapsedTime * 24) * 0.08);
         core.visible = true;
         core.scale.setScalar(0.55);
-        if (Math.random() < 0.52) {
-          this.spawnSparks(p.x, py, p.z, 0xfbbf24, 1, 0.85, 4, 0.25);
-          this.spawnPuffs(p.x, py, p.z, 0x1c1917, 1, 0.6, 1.2, 0.45, 1.2, 0.3, 0.64);
+        if (Math.random() < 0.48) {
+          this.spawnSparks(p.x, py, p.z, pPal.coreHex, 1, 0.85, 4, 0.25);
+          this.spawnPuffs(p.x, py, p.z, pPal.smokeHex, 1, 0.6, 1.2, 0.42, 1.15, 0.3, 0.54);
         }
       } else if (isTornado) {
         const isCat5 = p.kind === 'tornadoVortex';
@@ -6663,11 +7174,11 @@ export class VFXManager {
         core.visible = true;
         core.scale.set(1.06, 1.02, 1.06);
         core.rotation.y = -this.elapsedTime * 16;
-        if (Math.random() < (isCat5 || isHomingTorn ? 0.55 : 0.35)) {
-          this.spawnSparks(p.x, pGroundY + py + 0.55, p.z, isCat5 || isHomingTorn ? 0x38bdf8 : 0x5eead4, 1, 1.2, 2, 0.24);
+        if (Math.random() < (isCat5 || isHomingTorn ? 0.50 : 0.34)) {
+          this.spawnSparks(p.x, pGroundY + py + 0.55, p.z, pPal.trailHex, 1, 1.2, 2, 0.24);
         }
-        if (Math.random() < 0.28) {
-          this.spawnPuffs(p.x, pGroundY + 0.35, p.z, 0x475569, 1, 1.0, 1.5, 0.45, 1.45, 0.38, 0.56);
+        if (Math.random() < 0.24) {
+          this.spawnPuffs(p.x, pGroundY + 0.35, p.z, pPal.smokeHex, 1, 1.0, 1.5, 0.42, 1.35, 0.36, 0.48);
         }
       } else if (p.kind === 'jmBeam') {
         mesh.rotation.y = p.rotY;
@@ -6675,15 +7186,15 @@ export class VFXManager {
         mesh.scale.set(pulse, pulse, 1.2);
         core.visible = true;
         core.scale.set(0.32, 0.32, 1.02);
-        if (Math.random() < 0.5) {
-          this.spawnSparks(p.x, pGroundY + py, p.z, 0xfef08a, 1, 0.8, 4, 0.22);
+        if (Math.random() < 0.45) {
+          this.spawnSparks(p.x, pGroundY + py, p.z, pPal.trailHex, 1, 0.8, 4, 0.22);
         }
       } else if (p.kind === 'jmBolt') {
         mesh.scale.setScalar(1.05 + Math.sin(this.elapsedTime * 35) * 0.15);
         core.visible = true;
         core.scale.setScalar(0.34);
-        if (Math.random() < 0.35) {
-          this.spawnSparks(p.x, pGroundY + py, p.z, 0xf59e0b, 1, 0.6, 2, 0.18);
+        if (Math.random() < 0.34) {
+          this.spawnSparks(p.x, pGroundY + py, p.z, pPal.primaryHex, 1, 0.6, 2, 0.18);
         }
       } else if (p.kind === 'crescent' || p.kind === 'windBlade') {
         if (p.kind === 'crescent' && boosted) {
@@ -6694,28 +7205,53 @@ export class VFXManager {
         mesh.rotation.z = -p.rotY + Math.PI * 0.5;
         core.visible = true;
         core.scale.setScalar(0.45);
-        if (Math.random() < 0.34) {
-          this.spawnPuffs(p.x, pGroundY + py, p.z, p.kind === 'windBlade' ? 0xcbd5e1 : 0x09090b, 1, 0.3, 0.55, 0.25, 0.75, 0.24, 0.58);
+        if (Math.random() < 0.30) {
+          this.spawnPuffs(p.x, pGroundY + py, p.z, pPal.smokeHex, 1, 0.3, 0.55, 0.24, 0.7, 0.24, 0.48);
         }
-      } else if (p.kind === 'magnum' || p.kind === 'solarRailgun' || p.kind === 'bullet') {
+      } else if (
+        p.kind === 'magnum' ||
+        p.kind === 'solarRailgun' ||
+        p.kind === 'bullet' ||
+        p.kind === 'gunBullet' ||
+        p.kind === 'pellet' ||
+        p.kind === 'rifleRound' ||
+        p.kind === 'sniperBeam' ||
+        p.kind === 'minigunRound'
+      ) {
         mesh.rotation.y = p.rotY;
-        if (isRicochet) {
+        if (p.kind === 'sniperBeam') {
+          mesh.scale.set(0.78, 0.78, 2.25);
+          core.visible = true;
+          core.scale.set(0.45, 0.45, 2.05);
+          if (Math.random() < 0.72) {
+            this.spawnSparks(p.x, pGroundY + py, p.z, 0xfef08a, 1, 0.9, 3, 0.22);
+          }
+        } else if (p.kind === 'pellet') {
+          mesh.scale.set(0.7, 0.7, 0.72);
+          core.visible = true;
+          core.scale.set(0.32, 0.32, 0.72);
+        } else if (p.kind === 'rifleRound' || p.kind === 'gunBullet' || p.kind === 'minigunRound') {
+          const s = p.kind === 'rifleRound' ? 1.08 : p.kind === 'minigunRound' ? 0.85 : 0.94;
+          mesh.scale.set(s, s, s * 1.15);
+          core.visible = true;
+          core.scale.set(0.38, 0.38, 1.05);
+        } else if (isRicochet) {
           const rPulse = 1.38 + Math.sin(this.elapsedTime * 34 + i) * 0.12;
           mesh.scale.set(rPulse, rPulse, rPulse * 1.18);
           core.visible = true;
           core.scale.set(0.58, 0.58, 1.18);
-          if (Math.random() < 0.65) {
-            this.spawnSparks(p.x, pGroundY + py, p.z, isAscDamenProj ? 0x18181b : 0xfde047, 1, 0.72, 2, 0.18);
+          if (Math.random() < 0.55) {
+            this.spawnSparks(p.x, pGroundY + py, p.z, pPal.isDarkCore ? pPal.secondaryHex : pPal.trailHex, 1, 0.72, 2, 0.18);
           }
         } else {
           core.visible = true;
           core.scale.set(0.34, 0.34, 1.0);
-          if ((p.kind === 'solarRailgun' || (p.kind === 'magnum' && p.isOverdrive)) && Math.random() < 0.45) {
+          if ((p.kind === 'solarRailgun' || (p.kind === 'magnum' && p.isOverdrive)) && Math.random() < 0.42) {
             this.spawnSparks(
               p.x,
               pGroundY + py,
               p.z,
-              isAscDamenProj ? 0x18181b : p.kind === 'magnum' ? 0xfacc15 : 0xf59e0b,
+              pPal.isDarkCore ? pPal.secondaryHex : pPal.trailHex,
               1,
               0.75,
               2,
@@ -6732,6 +7268,7 @@ export class VFXManager {
         const dist = Math.hypot(p.x - ox, pGroundY + py - oy, p.z - oz);
         if (dist > 0.1) {
           slot.tether.visible = true;
+          slot.tether.material.color.setHex(pPal.isDarkCore ? pPal.coreHex : pPal.primaryHex);
           slot.tether.position.set((ox + p.x) * 0.5, (oy + pGroundY + py) * 0.5, (oz + p.z) * 0.5);
           slot.tether.lookAt(p.x, pGroundY + py, p.z);
           slot.tether.scale.set(1.0, 1.0, dist);
@@ -6775,17 +7312,17 @@ export class VFXManager {
 
       vis.ringA.rotation.x = elapsed * 1.6;
       vis.ringA.rotation.y = elapsed * 1.1;
-      vis.ringA.material.opacity = 0.46 * fade;
+      vis.ringA.material.opacity = 0.84 * fade;
 
       vis.ringB.rotation.y = -elapsed * 1.8;
       vis.ringB.rotation.z = elapsed * 1.2;
-      vis.ringB.material.opacity = 0.46 * fade;
+      vis.ringB.material.opacity = 0.84 * fade;
 
       vis.groundRing.visible = orb.active;
       vis.groundRing.position.y = -(AWAKENING_CONFIG.ORB_HOVER_HEIGHT + bob) + 0.08;
       vis.groundRing.scale.setScalar(0.35 + frac * 1.15);
       vis.groundRing.material.color.setHex(urgent ? 0xf43f5e : 0xf59e0b);
-      vis.groundRing.material.opacity = clampAdditiveOpacity(0.38 + Math.sin(elapsed * (urgent ? 14 : 6)) * 0.08, true) * fade;
+      vis.groundRing.material.opacity = clampAdditiveOpacity(0.80 + Math.sin(elapsed * (urgent ? 14 : 6)) * 0.08) * fade;
 
       const labelText = `AWAKENING — ${Math.max(0, rem).toFixed(1)}s`;
       if (vis.lastLabelText !== labelText) {
@@ -6813,10 +7350,10 @@ export class VFXManager {
       }
 
       const pulse = 1 + Math.sin(elapsed * 5.2) * 0.12;
-      vis.column.material.opacity = clampAdditiveOpacity(0.20 + Math.sin(elapsed * 4.5) * 0.04, true) * fade;
+      vis.column.material.opacity = clampAdditiveOpacity(0.62 + Math.sin(elapsed * 4.5) * 0.08, true) * fade;
       vis.column.scale.set(pulse, 1, pulse);
 
-      (vis.haloSprite.material as THREE.SpriteMaterial).opacity = clampAdditiveOpacity(0.42 + Math.sin(elapsed * 6.0) * 0.06, true) * fade;
+      (vis.haloSprite.material as THREE.SpriteMaterial).opacity = clampAdditiveOpacity(0.82 + Math.sin(elapsed * 6.0) * 0.06) * fade;
       vis.haloSprite.scale.setScalar((3.4 + Math.sin(elapsed * 4.5) * 0.35) * (0.7 + fade * 0.3));
 
       (vis.labelSprite.material as THREE.SpriteMaterial).opacity = fade;
@@ -6833,7 +7370,7 @@ export class VFXManager {
         );
         pt.mesh.rotation.y = elapsed * 5;
         pt.mesh.scale.setScalar((1 - t * 0.45) * (0.8 + fade * 0.3));
-        pt.mesh.material.opacity = Math.sin(t * Math.PI) * 0.46 * fade;
+        pt.mesh.material.opacity = Math.sin(t * Math.PI) * 0.86 * fade;
       }
     }
   }
@@ -6861,6 +7398,7 @@ export class VFXManager {
     for (const actor of actors) {
       if (actor.isKO || !actor.channelKind) continue;
       const groundY = getMapTerrainHeight(mapId, actor.x, actor.z);
+      const actorPal = resolveSkinVfxPalette(actor.fighterId, actor.skinId);
 
       if (actor.channelKind === 'jm_kamehameha_charge' && kameIdx < this.kamehamehaRigs.length) {
         const rig = this.kamehamehaRigs[kameIdx++];
@@ -6882,6 +7420,11 @@ export class VFXManager {
         rig.trenchLeft.visible = false;
         rig.trenchRight.visible = false;
         for (const ring of rig.rings) ring.visible = false;
+
+        rig.chargeCore.material.color.setHex(actorPal.coreHex);
+        rig.chargeAura.material.color.setHex(actorPal.secondaryHex);
+        rig.chargeRingA.material.color.setHex(actorPal.primaryHex);
+        rig.chargeRingB.material.color.setHex(actorPal.secondaryHex);
 
         rig.chargeCore.scale.setScalar(0.28 + prog * 0.45 + Math.sin(elapsed * 42) * 0.05);
         rig.chargeAura.scale.setScalar(0.65 + prog * 1.15 + Math.cos(elapsed * 34) * 0.12);
@@ -6909,6 +7452,16 @@ export class VFXManager {
         rig.trenchLeft.visible = true;
         rig.trenchRight.visible = true;
 
+        rig.chargeCore.material.color.setHex(actorPal.coreHex);
+        rig.chargeAura.material.color.setHex(actorPal.secondaryHex);
+        rig.chargeRingA.material.color.setHex(actorPal.primaryHex);
+        rig.chargeRingB.material.color.setHex(actorPal.secondaryHex);
+        rig.innerBeam.material.color.setHex(actorPal.coreHex);
+        rig.outerBeam.material.color.setHex(actorPal.secondaryHex);
+        rig.coilA.material.color.setHex(actorPal.secondaryHex);
+        rig.coilB.material.color.setHex(actorPal.trailHex);
+        rig.scorchStrip.material.color.setHex(actorPal.primaryHex);
+
         rig.chargeCore.scale.setScalar((0.52 + Math.sin(elapsed * 32) * 0.08) * fade);
         rig.chargeAura.scale.setScalar((1.45 + Math.cos(elapsed * 28) * 0.16) * fade);
         rig.chargeRingA.scale.setScalar((1.05 + Math.sin(elapsed * 24) * 0.15) * fade);
@@ -6919,16 +7472,16 @@ export class VFXManager {
         rig.innerBeam.scale.set(flicker * fade, flicker * fade, 1);
         rig.outerBeam.scale.set((1.1 + Math.cos(elapsed * 36) * 0.12) * fade, (1.1 + Math.cos(elapsed * 36) * 0.12) * fade, 1);
         rig.outerBeam.rotation.z = elapsed * 8;
-        rig.innerBeam.material.opacity = 0.84 * fade;
-        rig.outerBeam.material.opacity = 0.62 * fade;
+        rig.innerBeam.material.opacity = 0.90 * fade;
+        rig.outerBeam.material.opacity = 0.84 * fade;
         rig.coilA.rotation.z = elapsed * 15;
         rig.coilB.rotation.z = elapsed * 15;
-        rig.coilA.material.opacity = 0.74 * fade;
-        rig.coilB.material.opacity = 0.76 * fade;
+        rig.coilA.material.opacity = 0.86 * fade;
+        rig.coilB.material.opacity = 0.86 * fade;
 
         const floorOffY = -(actor.y + 1.25) + 0.28;
         rig.scorchStrip.position.set(0, floorOffY, 0.85);
-        rig.scorchStrip.material.opacity = (0.56 + Math.sin(elapsed * 26) * 0.08) * fade;
+        rig.scorchStrip.material.opacity = (0.80 + Math.sin(elapsed * 26) * 0.08) * fade;
         rig.trenchLeft.position.y = floorOffY + 0.08;
         rig.trenchRight.position.y = floorOffY + 0.08;
         rig.trenchLeft.material.opacity = 0.88 * fade;
@@ -6937,12 +7490,13 @@ export class VFXManager {
         for (let r = 0; r < rig.rings.length; r++) {
           const ring = rig.rings[r];
           ring.visible = true;
+          ring.material.color.setHex(r % 2 === 0 ? actorPal.primaryHex : actorPal.secondaryHex);
           const slide = ((elapsed * 3.6 + r / rig.rings.length) % 1) * AWAKENING_CONFIG.JM_KAMEHAMEHA_RANGE;
           ring.position.set(0, 0, 1.2 + slide);
           ring.rotation.z = elapsed * (r % 2 === 0 ? 11 : -11);
           const sc = (0.85 + Math.sin(elapsed * 20 + r) * 0.18) * fade;
           ring.scale.setScalar(sc);
-          ring.material.opacity = (1 - (slide / AWAKENING_CONFIG.JM_KAMEHAMEHA_RANGE) * 0.45) * 0.72 * fade;
+          ring.material.opacity = (1 - (slide / AWAKENING_CONFIG.JM_KAMEHAMEHA_RANGE) * 0.25) * 0.88 * fade;
         }
       } else if (actor.channelKind === 'khen_domain' && khenIdx < this.khenDomainRigs.length) {
         const rig = this.khenDomainRigs[khenIdx++];
@@ -6952,6 +7506,9 @@ export class VFXManager {
         const cGround = getMapTerrainHeight(mapId, cx, cz);
         const rad = AWAKENING_CONFIG.KHEN_OMNISLASH_RADIUS;
         rig.group.position.set(cx, cGround + 0.28, cz);
+        rig.outerRing.material.color.setHex(actorPal.primaryHex);
+        rig.innerRune.material.color.setHex(actorPal.coreHex);
+        rig.floorDisc.material.color.setHex(actorPal.domainFloorHex);
         rig.outerRing.scale.setScalar(rad * (1 + Math.sin(elapsed * 9) * 0.03));
         rig.innerRune.scale.setScalar(rad * 0.82);
         rig.innerRune.rotation.z = -elapsed * 3.8;
@@ -6961,6 +7518,7 @@ export class VFXManager {
           const ang = (c / rig.clones.length) * Math.PI * 2 + elapsed * 1.45;
           const lunge = Math.sin(elapsed * 16 + c * 1.3) * 1.4;
           const d = rad * 0.72 - Math.max(0, lunge);
+          rig.clones[c].material.color.setHex(c % 2 === 0 ? 0x09090b : actorPal.secondaryHex);
           rig.clones[c].position.set(Math.cos(ang) * d, 0.85, Math.sin(ang) * d);
           rig.clones[c].rotation.y = -ang + Math.PI * 0.5;
         }
@@ -6972,6 +7530,7 @@ export class VFXManager {
           const x2 = Math.cos(a2) * (rad * 0.75);
           const z2 = Math.sin(a2) * (rad * 0.75);
           const h = 0.7 + (s % 3) * 0.45;
+          rig.slashes[s].material.color.setHex(s % 2 === 0 ? actorPal.coreHex : actorPal.primaryHex);
           rig.slashes[s].position.set((x1 + x2) * 0.5, h, (z1 + z2) * 0.5);
           rig.slashes[s].lookAt(cx + x2, cGround + 0.28 + h, cz + z2);
           const len = Math.hypot(x2 - x1, z2 - z1);
@@ -6979,10 +7538,14 @@ export class VFXManager {
         }
       } else if (actor.channelKind === 'damen_arsenal' && damenIdx < this.damenArsenalRigs.length) {
         const rig = this.damenArsenalRigs[damenIdx++];
-        const isAscDamen = actor.skinId === 'ascended';
         rig.group.visible = true;
         rig.group.position.set(actor.x, groundY + actor.y + 1.35, actor.z);
         rig.group.rotation.set(0, actor.rotY, 0);
+
+        const gunBaseHex = actorPal.primaryHex;
+        const gunEmissiveHex = actorPal.isDarkCore ? 0x334155 : actorPal.secondaryHex;
+        const flashHex = actorPal.coreHex;
+        const tracerHex = actorPal.isDarkCore ? actorPal.secondaryHex : actorPal.primaryHex;
 
         for (let g = 0; g < rig.guns.length; g++) {
           const arcFrac = (g / (rig.guns.length - 1)) - 0.5;
@@ -6992,17 +7555,17 @@ export class VFXManager {
           const gy = 0.25 + Math.cos(arcAng * 1.4) * 0.45;
           const gz = -Math.cos(arcAng) * 0.75 - recoil;
 
-          rig.guns[g].material.color.setHex(isAscDamen ? 0x09090b : 0xeab308);
-          rig.guns[g].material.emissive.setHex(isAscDamen ? 0x334155 : 0xca8a04);
+          rig.guns[g].material.color.setHex(gunBaseHex);
+          rig.guns[g].material.emissive.setHex(gunEmissiveHex);
           rig.guns[g].position.set(gx, gy, gz);
           rig.guns[g].rotation.y = arcFrac * 0.42;
-          rig.flashes[g].material.color.setHex(isAscDamen ? 0xcbd5e1 : 0xfef08a);
+          rig.flashes[g].material.color.setHex(flashHex);
           rig.flashes[g].position.set(gx + Math.sin(arcFrac * 0.42) * 0.65, gy, gz + 0.65);
           rig.flashes[g].scale.setScalar(0.45 + recoil * 1.6);
-          rig.flashes[g].material.opacity = clampAdditiveOpacity(0.52 + recoil * 0.75);
+          rig.flashes[g].material.opacity = clampAdditiveOpacity(0.80 + recoil * 0.25);
 
           const trDist = 11.5;
-          rig.tracers[g].material.color.setHex(isAscDamen ? 0x18181b : 0xf59e0b);
+          rig.tracers[g].material.color.setHex(tracerHex);
           rig.tracers[g].position.set(
             gx + Math.sin(arcFrac * 0.42) * (trDist * 0.5),
             gy,
@@ -7010,12 +7573,15 @@ export class VFXManager {
           );
           rig.tracers[g].rotation.set(0, arcFrac * 0.42, 0);
           rig.tracers[g].scale.set(0.85, 0.85, trDist);
-          rig.tracers[g].material.opacity = clampAdditiveOpacity(0.46 + recoil * 0.78);
+          rig.tracers[g].material.opacity = clampAdditiveOpacity(0.80 + recoil * 0.25);
         }
       } else if (actor.channelKind === 'marjohn_typhoon' && marjIdx < this.marjohnTyphoonRigs.length) {
         const rig = this.marjohnTyphoonRigs[marjIdx++];
         rig.group.visible = true;
         rig.group.position.set(actor.x, groundY, actor.z);
+        rig.outerFunnel.material.color.setHex(actorPal.secondaryHex);
+        rig.innerFunnel.material.color.setHex(actorPal.trailHex);
+        rig.groundRing.material.color.setHex(actorPal.primaryHex);
         rig.outerFunnel.position.y = 0.2;
         rig.outerFunnel.rotation.y = elapsed * 10;
         rig.outerFunnel.scale.set(8.2, 5.2, 8.2);
@@ -7025,13 +7591,14 @@ export class VFXManager {
         rig.groundRing.scale.setScalar(AWAKENING_CONFIG.MARJOHN_TYPHOON_RADIUS * (1 + Math.sin(elapsed * 8) * 0.04));
         for (let r = 0; r < rig.ribbons.length; r++) {
           const rb = rig.ribbons[r];
+          rb.material.color.setHex(r % 2 === 0 ? actorPal.primaryHex : actorPal.coreHex);
           rb.position.y = 0.25 + (r % 2) * 0.35;
           const scXZ = 4.2 + r * 1.45;
           rb.scale.set(scXZ, 4.6 + r * 0.45, scXZ);
           rb.rotation.y = elapsed * (r % 2 === 0 ? 11 : -13) + (r / rig.ribbons.length) * Math.PI * 2;
         }
         if (Math.random() < 0.35) {
-          this.spawnPuffs(actor.x, groundY + 0.5, actor.z, 0x475569, 1, 2.2, 1.8, 0.8, 2.5, 0.48, 0.58);
+          this.spawnPuffs(actor.x, groundY + 0.5, actor.z, actorPal.smokeHex, 1, 2.2, 1.8, 0.8, 2.5, 0.48, 0.58);
         }
         if (Math.random() < 0.25) {
           const a = Math.random() * Math.PI * 2;
@@ -7043,7 +7610,7 @@ export class VFXManager {
             actor.x + Math.cos(a + 0.5) * rOut,
             groundY + 0.4,
             actor.z + Math.sin(a + 0.5) * rOut,
-            0x38bdf8,
+            actorPal.trailHex,
             0.18,
             0.2,
             0.38
@@ -7053,6 +7620,7 @@ export class VFXManager {
         const rig = this.primeMeteorRigs[primeIdx++];
         rig.group.visible = true;
         rig.group.position.set(actor.x, groundY, actor.z);
+        rig.auraSphere.material.color.setHex(actorPal.primaryHex);
         rig.auraSphere.position.set(0, actor.y + 1.1, 0);
         rig.auraSphere.scale.setScalar(1.35 + Math.sin(elapsed * 18) * 0.14);
 
@@ -7061,6 +7629,8 @@ export class VFXManager {
         const tGround = getMapTerrainHeight(mapId, tx, tz);
         rig.targetGroup.position.set(tx - actor.x, tGround - groundY + 0.28, tz - actor.z);
         const rad = AWAKENING_CONFIG.PRIME_METEOR_RADIUS;
+        rig.targetRing.material.color.setHex(actorPal.primaryHex);
+        rig.targetDisc.material.color.setHex(actorPal.secondaryHex);
         rig.targetRing.scale.setScalar(rad * (1 + Math.sin(elapsed * 14) * 0.05));
         rig.targetDisc.scale.setScalar(rad);
 
@@ -7068,6 +7638,7 @@ export class VFXManager {
           const fall = (elapsed * 2.8 + m * 0.25) % 1;
           const ang = m * 1.57 + elapsed * 2.2;
           const offR = (1 - fall) * 2.1;
+          rig.meteors[m].material.color.setHex(m % 2 === 0 ? actorPal.primaryHex : actorPal.coreHex);
           rig.meteors[m].position.set(Math.cos(ang) * offR, (1 - fall) * 9.5 + 0.6, Math.sin(ang) * offR);
           rig.meteors[m].scale.setScalar(0.85 + Math.sin(elapsed * 20 + m) * 0.15);
         }
@@ -7081,6 +7652,7 @@ export class VFXManager {
       const rig = this.iceNovaRigs[iceIdx++];
       rig.zoneId = z.id;
       rig.group.visible = true;
+      const zPal = resolveEventSkinPalette(z.fighterId ?? 'jm', z.skinId, z.colorHex);
 
       const groundY = getMapTerrainHeight(mapId, z.x, z.z);
       rig.group.position.set(z.x, groundY + z.y, z.z);
@@ -7092,37 +7664,46 @@ export class VFXManager {
       if (age >= shatterAt && !this.shatteredIceZoneIds.has(z.id)) {
         if (this.shatteredIceZoneIds.size > 16) this.shatteredIceZoneIds.clear();
         this.shatteredIceZoneIds.add(z.id);
-        this.spawnCraterSlam(z.x, groundY, z.z, z.radius * 0.95, 0xf59e0b, 0x06b6d4, true);
+        this.spawnCraterSlam(z.x, groundY, z.z, z.radius * 0.95, zPal.primaryHex, zPal.secondaryHex, true, zPal.coreHex);
       }
 
+      rig.ring.material.color.setHex(zPal.primaryHex);
       rig.ring.scale.setScalar(z.radius * (1 + Math.sin(elapsed * 10) * 0.04));
-      rig.ring.material.opacity = 0.76 * fade;
+      rig.ring.material.opacity = 0.88 * fade;
+
+      rig.dome.material.color.setHex(zPal.secondaryHex);
 
       if (age < shatterAt) {
         const rise = Math.min(1, age / 0.18);
         rig.dome.visible = true;
         rig.dome.scale.setScalar(z.radius * 0.85 * rise);
-        rig.dome.material.opacity = 0.24 * rise;
-        for (const p of rig.pillars) {
+        rig.dome.material.opacity = 0.62 * rise;
+        for (let pIdx = 0; pIdx < rig.pillars.length; pIdx++) {
+          const p = rig.pillars[pIdx];
           p.mesh.visible = true;
+          p.mesh.material.color.setHex(pIdx % 2 === 0 ? zPal.secondaryHex : zPal.primaryHex);
+          p.core.material.color.setHex(zPal.coreHex);
           p.mesh.position.set(Math.cos(p.angle) * p.dist, 0.1, Math.sin(p.angle) * p.dist);
           p.mesh.scale.set(1.0, Math.max(0.08, rise * p.heightScale), 1.0);
-          p.mesh.material.opacity = 0.74;
-          p.core.material.opacity = 0.84;
+          p.mesh.material.opacity = 0.86;
+          p.core.material.opacity = 0.90;
         }
       } else {
         const afterShatter = Math.min(1, (age - shatterAt) / 0.55);
         rig.dome.visible = afterShatter < 0.85;
         rig.dome.scale.setScalar(z.radius * (0.85 + afterShatter * 0.65));
-        rig.dome.material.opacity = Math.max(0, (1 - afterShatter) * 0.28);
-        for (const p of rig.pillars) {
+        rig.dome.material.opacity = Math.max(0, (1 - afterShatter) * 0.64);
+        for (let pIdx = 0; pIdx < rig.pillars.length; pIdx++) {
+          const p = rig.pillars[pIdx];
           const outDist = p.dist + afterShatter * 5.2;
           p.mesh.visible = afterShatter < 0.95;
+          p.mesh.material.color.setHex(pIdx % 2 === 0 ? zPal.secondaryHex : zPal.primaryHex);
+          p.core.material.color.setHex(zPal.coreHex);
           p.mesh.position.set(Math.cos(p.angle) * outDist, 0.25 + afterShatter * 2.2, Math.sin(p.angle) * outDist);
           p.mesh.rotation.x = afterShatter * 1.4;
           p.mesh.scale.setScalar(Math.max(0.1, 1 - afterShatter * 0.85));
-          p.mesh.material.opacity = Math.max(0, (1 - afterShatter) * 0.74);
-          p.core.material.opacity = Math.max(0, (1 - afterShatter) * 0.82);
+          p.mesh.material.opacity = Math.max(0, (1 - afterShatter) * 0.86);
+          p.core.material.opacity = Math.max(0, (1 - afterShatter) * 0.90);
         }
       }
     }
@@ -7146,11 +7727,10 @@ export class VFXManager {
       return;
     }
 
-    const kit1 = AWAKENING_CONFIG.AWAKENED_KITS[cutscene.p1FighterId];
-    const kit2 = AWAKENING_CONFIG.AWAKENED_KITS[cutscene.p2FighterId];
-    const p1Color = kit1.auraPrimaryHex;
-    const p2Color =
-      cutscene.p1FighterId === cutscene.p2FighterId ? kit2.auraSecondaryHex : kit2.auraPrimaryHex;
+    const pal1 = resolveSkinVfxPalette(cutscene.p1FighterId, cutscene.p1SkinId ?? p1?.skinId);
+    const pal2 = resolveSkinVfxPalette(cutscene.p2FighterId, cutscene.p2SkinId ?? p2?.skinId);
+    const p1Color = pal1.additiveHex;
+    const p2Color = pal1.additiveHex === pal2.additiveHex ? pal2.secondaryHex : pal2.additiveHex;
 
     const halfSep = AWAKENING_CONFIG.CLASH_SEPARATION_DISTANCE * 0.5;
     const p1X = p1?.x ?? -halfSep;
@@ -7181,10 +7761,12 @@ export class VFXManager {
     this.cutsceneP2Beam.rotation.set(0, -yaw, 0);
     this.cutsceneP2Beam.scale.set(len2, pulse2, pulse2);
 
+    this.cutsceneCore.material.color.setHex(pal1.coreHex);
     this.cutsceneCore.position.set(clashX, beamY, clashZ);
     const coreScale = 0.65 + Math.sin(elapsed * 28) * 0.14;
     this.cutsceneCore.scale.setScalar(coreScale);
 
+    this.cutsceneCoreRing.material.color.setHex(pal2.coreHex);
     this.cutsceneCoreRing.position.set(clashX, beamY, clashZ);
     this.cutsceneCoreRing.rotation.y = yaw + Math.PI * 0.5;
     this.cutsceneCoreRing.rotation.z = elapsed * 12;
@@ -7193,7 +7775,7 @@ export class VFXManager {
     this.clashSparkTimer -= dt;
     if (this.clashSparkTimer <= 0) {
       this.clashSparkTimer = 0.09;
-      this.spawnSparks(clashX, beamY, clashZ, 0xfef08a, 4, 1.4, 8, 0.25);
+      this.spawnSparks(clashX, beamY, clashZ, pal1.coreHex, 4, 1.4, 8, 0.25);
     }
   }
 
@@ -7208,12 +7790,17 @@ export class VFXManager {
 
     for (const t of turrets) {
       const groundY = getMapTerrainHeight(mapId, t.x, t.z);
+      const tPal = resolveSkinVfxPalette(t.fighterId, t.skinId);
       if (t.kind === 'storm_tornado') {
         if (tornadoIdx >= this.turretTornadoPool.length) continue;
         const slot = this.turretTornadoPool[tornadoIdx++];
         const wy = Math.max(groundY, t.y);
         slot.group.visible = true;
         slot.group.position.set(t.x, wy, t.z);
+        slot.outer.material.color.setHex(tPal.primaryHex);
+        slot.outer.material.emissive.setHex(tPal.secondaryHex);
+        slot.inner.material.color.setHex(tPal.coreHex);
+        slot.baseRing.material.color.setHex(tPal.trailHex);
         slot.outer.rotation.y = elapsed * 14.0;
         slot.inner.rotation.y = -elapsed * 18.0;
         const pulse = 1.0 + Math.sin(elapsed * 10.0) * 0.08;
@@ -7221,10 +7808,10 @@ export class VFXManager {
         slot.baseRing.rotation.z = elapsed * 4.5;
         slot.baseRing.scale.setScalar(2.4 + Math.sin(elapsed * 8.0) * 0.18);
         if (Math.random() < 0.28) {
-          this.spawnSparks(t.x, wy + 1.1 + Math.random() * 1.4, t.z, 0x38bdf8, 1, 1.2, 2, 0.25);
+          this.spawnSparks(t.x, wy + 1.1 + Math.random() * 1.4, t.z, tPal.trailHex, 1, 1.2, 2, 0.25);
         }
         if (Math.random() < 0.16) {
-          this.spawnPuffs(t.x, wy + 0.35, t.z, 0xcbd5e1, 1, 0.9, 1.2, 0.35, 1.1, 0.32, 0.45);
+          this.spawnPuffs(t.x, wy + 0.35, t.z, tPal.smokeHex, 1, 0.9, 1.2, 0.35, 1.1, 0.32, 0.45);
         }
       } else if (t.kind === 'asura_volcano') {
         if (volcanoIdx >= this.turretVolcanoPool.length) continue;
@@ -7233,30 +7820,33 @@ export class VFXManager {
         slot.group.visible = true;
         slot.group.position.set(t.x, wy, t.z);
         slot.group.rotation.y = t.rotY;
+        slot.cone.material.emissive.setHex(tPal.secondaryHex);
+        slot.lava.material.color.setHex(tPal.primaryHex);
+        slot.lava.material.emissive.setHex(tPal.secondaryHex);
+        slot.baseRing.material.color.setHex(tPal.primaryHex);
         const rumble = 1.0 + Math.sin(elapsed * 16.0) * 0.05;
         slot.lava.scale.set(rumble, 1.0 + Math.sin(elapsed * 12.0) * 0.16, rumble);
         slot.baseRing.rotation.z = -elapsed * 3.5;
         slot.baseRing.scale.setScalar(2.2 + Math.sin(elapsed * 7.0) * 0.16);
         if (Math.random() < 0.36) {
-          this.spawnSparks(t.x, wy + 2.15, t.z, 0xfbbf24, 1, 0.85, 6, 0.34);
+          this.spawnSparks(t.x, wy + 2.15, t.z, tPal.coreHex, 1, 0.85, 6, 0.34);
         }
         if (Math.random() < 0.22) {
-          this.spawnPuffs(t.x, wy + 2.2, t.z, 0x1c1917, 1, 0.55, 1.4, 0.45, 1.4, 0.45, 0.62);
+          this.spawnPuffs(t.x, wy + 2.2, t.z, tPal.smokeHex, 1, 0.55, 1.4, 0.45, 1.4, 0.45, 0.62);
         }
       } else if (t.kind === 'solar_gun') {
         if (solarIdx >= this.turretSolarGunPool.length) continue;
         const slot = this.turretSolarGunPool[solarIdx++];
-        const isAsc = t.skinId === 'ascended';
         const wy = Math.max(groundY + 2.05, t.y);
         slot.group.visible = true;
         slot.group.position.set(t.x, wy, t.z);
         slot.group.rotation.y = t.rotY;
-        slot.gun.material.color.setHex(isAsc ? 0x09090b : 0xfacc15);
-        slot.gun.material.emissive.setHex(isAsc ? 0x475569 : 0xca8a04);
-        slot.halo.material.color.setHex(isAsc ? 0xcbd5e1 : 0xfef08a);
+        slot.gun.material.color.setHex(tPal.primaryHex);
+        slot.gun.material.emissive.setHex(tPal.isDarkCore ? 0x475569 : tPal.secondaryHex);
+        slot.halo.material.color.setHex(tPal.coreHex);
         slot.halo.rotation.z = elapsed * 5.8 + (t.headOffsetIndex ?? 0);
         if (Math.random() < 0.12) {
-          this.spawnSparks(t.x, wy, t.z, isAsc ? 0x18181b : 0xfef08a, 1, 0.35, 1, 0.22);
+          this.spawnSparks(t.x, wy, t.z, tPal.isDarkCore ? tPal.secondaryHex : tPal.coreHex, 1, 0.35, 1, 0.22);
         }
       }
     }
@@ -7352,10 +7942,20 @@ export class VFXManager {
       const slot = this.abyssalClonePool[i];
       const groundY = getMapTerrainHeight(mapId, c.x, c.z);
       const wy = Math.max(groundY, c.y);
+      const cPal = resolveSkinVfxPalette('khen', c.skinId);
 
       slot.group.visible = true;
       slot.group.position.set(c.x, wy, c.z);
       slot.group.rotation.y = c.rotY;
+
+      slot.torso.material.emissive.setHex(cPal.secondaryHex);
+      (slot.head.material as THREE.MeshStandardMaterial).emissive.setHex(cPal.secondaryHex);
+      slot.leftArm.material.color.setHex(cPal.secondaryHex);
+      slot.leftArm.material.emissive.setHex(cPal.primaryHex);
+      (slot.rightArm.material as THREE.MeshStandardMaterial).color.setHex(cPal.secondaryHex);
+      (slot.rightArm.material as THREE.MeshStandardMaterial).emissive.setHex(cPal.primaryHex);
+      slot.visor.material.color.setHex(cPal.coreHex);
+      slot.auraRing.material.color.setHex(cPal.primaryHex);
 
       const isSwinging = c.actionState === 'attack' || c.swingTimer > 0.02;
       const isMoving = c.actionState === 'move';
@@ -7374,21 +7974,21 @@ export class VFXManager {
 
       const hpRounded = Math.max(0, Math.round(c.hp));
       const maxHpRounded = Math.max(1, Math.round(c.maxHp));
-      const hpKey = `${hpRounded}/${maxHpRounded}`;
+      const hpKey = `${c.skinId ?? 'ascended'}:${hpRounded}/${maxHpRounded}`;
       if (slot.lastHpKey !== hpKey) {
         slot.lastHpKey = hpKey;
         const ctx = slot.hpCanvas.getContext('2d');
         if (ctx) {
           ctx.clearRect(0, 0, 256, 56);
           ctx.fillStyle = 'rgba(15, 7, 32, 0.88)';
-          ctx.strokeStyle = '#c084fc';
+          ctx.strokeStyle = cPal.primaryCss;
           ctx.lineWidth = 3;
           ctx.beginPath();
           ctx.roundRect(8, 12, 240, 32, 10);
           ctx.fill();
           ctx.stroke();
           const ratio = Math.max(0, Math.min(1, c.hp / maxHpRounded));
-          ctx.fillStyle = '#a855f7';
+          ctx.fillStyle = cPal.secondaryCss;
           ctx.beginPath();
           ctx.roundRect(14, 18, Math.max(0, 228 * ratio), 20, 6);
           ctx.fill();
@@ -7402,7 +8002,7 @@ export class VFXManager {
       }
 
       if (Math.random() < 0.16) {
-        this.spawnPuffs(c.x, wy + 0.65, c.z, 0x09090b, 1, 0.45, 0.7, 0.25, 0.85, 0.26, 0.64);
+        this.spawnPuffs(c.x, wy + 0.65, c.z, cPal.smokeHex, 1, 0.45, 0.7, 0.25, 0.85, 0.26, 0.64);
       }
     }
   }
@@ -7419,9 +8019,21 @@ export class VFXManager {
       const slot = this.judgementSpearPool[i];
       const groundY = getMapTerrainHeight(mapId, s.x, s.z);
       const wy = Math.max(groundY, s.y);
+      const sPal = resolveSkinVfxPalette('jm', s.skinId);
 
       slot.group.visible = true;
       slot.group.position.set(s.x, wy, s.z);
+      slot.shaft.material.color.setHex(sPal.primaryHex);
+      slot.shaft.material.emissive.setHex(sPal.secondaryHex);
+      (slot.guard.material as THREE.MeshStandardMaterial).color.setHex(sPal.primaryHex);
+      (slot.guard.material as THREE.MeshStandardMaterial).emissive.setHex(sPal.secondaryHex);
+      slot.tip.material.color.setHex(sPal.secondaryHex);
+      slot.tip.material.emissive.setHex(sPal.primaryHex);
+      slot.halo.material.color.setHex(sPal.coreHex);
+      slot.baseCircle.material.color.setHex(sPal.primaryHex);
+      slot.baseRune.material.color.setHex(sPal.secondaryHex);
+      slot.baseDisc.material.color.setHex(sPal.trailHex);
+
       slot.spearBody.rotation.x = 0.05;
       slot.spearBody.rotation.y = elapsed * 0.6;
       slot.halo.rotation.z = elapsed * 5.2;
@@ -7430,11 +8042,11 @@ export class VFXManager {
       const circlePulse = 1.0 + Math.sin(elapsed * 6.0) * 0.04;
       slot.baseCircle.scale.setScalar(4.5 * circlePulse);
       slot.baseDisc.scale.setScalar(4.5 * circlePulse);
-      slot.baseDisc.material.opacity = clampAdditiveOpacity(0.16 + Math.sin(elapsed * 8.0) * 0.05);
+      slot.baseDisc.material.opacity = clampAdditiveOpacity(0.62 + Math.sin(elapsed * 8.0) * 0.08, true);
 
       if (slot.lastPulseCount !== s.pulseCount) {
         slot.lastPulseCount = s.pulseCount;
-        this.spawnSparks(s.x, wy + 1.2, s.z, 0xfacc15, 12, 1.4, 8, 0.35);
+        this.spawnSparks(s.x, wy + 1.2, s.z, sPal.primaryHex, 12, 1.4, 8, 0.35);
       }
 
       // Terrain-conforming expanding Judgement electric/gold ring wave
@@ -7448,13 +8060,23 @@ export class VFXManager {
         const wz = s.z + Math.sin(ang) * r;
         const segGroundY = getMapTerrainHeight(mapId, wx, wz);
         seg.visible = true;
+        seg.material.color.setHex(w % 2 === 0 ? sPal.secondaryHex : sPal.primaryHex);
         seg.position.set(wx, segGroundY + 0.24, wz);
         seg.lookAt(s.x, segGroundY + 0.24, s.z);
         seg.scale.set(segWidth, 1.0 + Math.sin(elapsed * 18 + w) * 0.25, 1.25);
       }
 
       if (Math.random() < 0.32) {
-        this.spawnSparks(s.x, wy + 1.2 + Math.random() * 4.5, s.z, Math.random() < 0.5 ? 0xfacc15 : 0x38bdf8, 1, 0.75, 2, 0.28);
+        this.spawnSparks(
+          s.x,
+          wy + 1.2 + Math.random() * 4.5,
+          s.z,
+          Math.random() < 0.5 ? sPal.primaryHex : sPal.secondaryHex,
+          1,
+          0.75,
+          2,
+          0.28
+        );
       }
     }
   }
@@ -7467,26 +8089,16 @@ export class VFXManager {
     fighterId?: FighterId,
     skinId?: SkinId
   ): void {
-    const isAscDamen = fighterId === 'damen' && skinId === 'ascended';
-    const primaryHex = isAscDamen ? 0x18181b : colorHex;
-    const secondarySparkHex = isAscDamen ? 0xcbd5e1 : 0xfef9c3;
+    const pal = resolveEventSkinPalette(fighterId, skinId, colorHex);
+    const primaryHex = pal.primaryHex;
+    const secondarySparkHex = pal.coreHex;
     const a = Math.random() * Math.PI * 2;
     const rad = 0.42 + Math.random() * 0.65;
     const px = x + Math.cos(a) * rad;
     const pz = z + Math.sin(a) * rad;
     this.spawnSparks(px, y + 0.55 + Math.random() * 0.8, pz, primaryHex, 2, 0.55, -2.5, 0.36);
     this.spawnSparks(px, y + 0.4 + Math.random() * 0.6, pz, secondarySparkHex, 1, 0.45, -2.0, 0.28);
-    const smokeHex =
-      fighterId === 'prime'
-        ? 0x1c1917
-        : fighterId === 'khen' || isAscDamen
-        ? 0x09090b
-        : fighterId === 'damen'
-        ? 0x475569
-        : fighterId === 'marjohn'
-        ? 0xcbd5e1
-        : colorHex;
-    this.spawnPuffs(px, y + 0.26, pz, smokeHex, 1, 0.3, 0.65, 0.16, 0.48, 0.34, 0.46);
+    this.spawnPuffs(px, y + 0.26, pz, pal.smokeHex, 1, 0.3, 0.65, 0.16, 0.48, 0.34, 0.46);
 
     if (fighterId === 'jm') {
       if (Math.random() < 0.45) {
@@ -7496,8 +8108,8 @@ export class VFXManager {
           z,
           a,
           0.12,
-          0x06b6d4,
-          0xfef9c3,
+          pal.secondaryHex,
+          pal.coreHex,
           1.25 + Math.random() * 0.35,
           16,
           0.26,
@@ -7513,7 +8125,7 @@ export class VFXManager {
           x + Math.cos(a2) * (rad + 0.85),
           y + 1.2 + Math.random() * 1.4,
           z + Math.sin(a2) * (rad + 0.85),
-          Math.random() < 0.5 ? 0x38bdf8 : 0xfef08a,
+          Math.random() < 0.5 ? pal.primaryHex : pal.secondaryHex,
           0.14,
           0.18,
           0.40
@@ -7533,24 +8145,15 @@ export class VFXManager {
     skinId: SkinId = 'ascended'
   ): void {
     if (skinId !== 'ascended') return;
-    const isAscDamen = fighterId === 'damen';
-    const primaryAuraHex = isAscDamen ? 0x09090b : 0xfacc15;
-    const accentHex =
-      isAscDamen
-        ? 0xcbd5e1
-        : fighterId === 'marjohn'
-        ? 0x38bdf8
-        : fighterId === 'prime'
-        ? 0xf43f5e
-        : fighterId === 'khen'
-        ? 0xc084fc
-        : 0x38bdf8;
+    const pal = resolveSkinVfxPalette(fighterId, skinId);
+    const primaryAuraHex = pal.primaryHex;
+    const accentHex = pal.coreHex;
     const ang = Math.random() * Math.PI * 2;
     const rad = 0.55 + Math.random() * 0.7;
     const px = x + Math.cos(ang) * rad;
     const pz = z + Math.sin(ang) * rad;
 
-    // Ascending celestial golden (or obsidian/silver for Obsidian Emo Damen) energy sparks
+    // Ascending skin-distinct awakened aura sparks
     this.spawnSparks(px, y + 0.25 + Math.random() * 0.9, pz, primaryAuraHex, 2, 0.65, -3.4, 0.44);
     this.spawnSparks(px, y + 0.45 + Math.random() * 0.8, pz, accentHex, 2, 0.6, -2.8, 0.38);
 
@@ -7573,8 +8176,8 @@ export class VFXManager {
 
     // Subtle pulsing Ascended ground ring + mist
     if (Math.random() < 0.38) {
-      this.spawnShockwave(x, y + 0.08, z, isAscDamen ? 0x18181b : 0xfacc15, 2.45, 0.38, -Math.PI * 0.5, true);
-      this.spawnPuffs(px, y + 0.22, pz, isAscDamen ? 0x09090b : 0xfef08a, 1, 0.3, 0.95, 0.22, 0.75, 0.42, 0.34);
+      this.spawnShockwave(x, y + 0.08, z, pal.trailHex, 2.45, 0.38, -Math.PI * 0.5, true);
+      this.spawnPuffs(px, y + 0.22, pz, pal.smokeHex, 1, 0.3, 0.95, 0.22, 0.75, 0.42, 0.34);
     }
 
     // Crackling Ascended lightning arc
@@ -7587,7 +8190,7 @@ export class VFXManager {
         x + Math.cos(a2) * (rad + 0.65),
         y + 1.45 + Math.random() * 1.1,
         z + Math.sin(a2) * (rad + 0.65),
-        Math.random() < 0.5 ? (isAscDamen ? 0x18181b : 0xfef08a) : accentHex,
+        Math.random() < 0.5 ? pal.secondaryHex : accentHex,
         0.13,
         0.18,
         0.36
@@ -7616,7 +8219,7 @@ export class VFXManager {
         const u = 1 - fl.life / fl.maxLife;
         const s = u < 0.35 ? THREE.MathUtils.lerp(0.4, fl.peakScale, u / 0.35) : THREE.MathUtils.lerp(fl.peakScale, 0.1, (u - 0.35) / 0.65);
         fl.mesh.scale.setScalar(s);
-        fl.mesh.material.opacity = (1 - u) * 0.82;
+        fl.mesh.material.opacity = (1 - u) * 0.92;
       }
     }
 
@@ -7629,7 +8232,7 @@ export class VFXManager {
         const u = sw.age / sw.maxAge;
         const sc = sw.reverse ? sw.startScale * (1 - u * 0.88) : sw.startScale + u * sw.maxRadius;
         sw.mesh.scale.setScalar(sc);
-        sw.mesh.material.opacity = (1 - u) * 0.78;
+        sw.mesh.material.opacity = (1 - u) * 0.88;
       }
     }
 
@@ -7641,9 +8244,9 @@ export class VFXManager {
         const u = sl.life / sl.maxLife;
         sl.mesh.rotation.z += sl.spinSpeed * dt;
         sl.mesh.scale.addScalar(sl.growSpeed * dt);
-        sl.mesh.material.opacity = u * 0.78;
+        sl.mesh.material.opacity = u * 0.88;
         if (sl.mesh.children[0]) {
-          ((sl.mesh.children[0] as THREE.Mesh).material as THREE.MeshBasicMaterial).opacity = u * 0.84;
+          ((sl.mesh.children[0] as THREE.Mesh).material as THREE.MeshBasicMaterial).opacity = u * 0.92;
         }
       }
     }
@@ -7657,7 +8260,7 @@ export class VFXManager {
         const sx = THREE.MathUtils.lerp(fn.startScaleX, fn.endScaleX, u);
         fn.mesh.scale.set(sx, fn.scaleY, sx);
         fn.mesh.rotation.y += fn.spinSpeed * dt;
-        fn.mesh.material.opacity = (1 - u) * 0.74;
+        fn.mesh.material.opacity = (1 - u) * 0.86;
       }
     }
 
@@ -7669,7 +8272,7 @@ export class VFXManager {
         const u = tr.life / tr.maxLife;
         tr.mesh.scale.x = tr.startScaleX * u;
         tr.mesh.scale.y = tr.startScaleX * u;
-        tr.mesh.material.opacity = u * 0.80;
+        tr.mesh.material.opacity = u * 0.88;
       }
     }
 
@@ -7691,7 +8294,7 @@ export class VFXManager {
             sp.mesh.quaternion.copy(_quat);
           }
         }
-        sp.mesh.material.opacity = (sp.life / sp.maxLife) * 0.84;
+        sp.mesh.material.opacity = (sp.life / sp.maxLife) * 0.92;
       }
     }
 
@@ -7715,7 +8318,7 @@ export class VFXManager {
       if (!cr.mesh.visible) continue;
       cr.life -= dt;
       if (cr.life <= 0) cr.mesh.visible = false;
-      else cr.mesh.material.opacity = (cr.life / cr.maxLife) * 0.68;
+      else cr.mesh.material.opacity = (cr.life / cr.maxLife) * 0.86;
     }
 
     for (const cs of this.casings) {
@@ -7776,12 +8379,12 @@ export class VFXManager {
       if (b.life <= 0) b.mesh.visible = false;
       else {
         const u = b.life / b.maxLife;
-        b.mesh.material.opacity = u * 0.78;
+        b.mesh.material.opacity = u * 0.90;
         b.mesh.scale.set(0.65 + u * 0.65, 0.65 + u * 0.65, 1);
         b.coilA.rotation.z += dt * 12;
         b.coilB.rotation.z += dt * 12;
-        b.coilA.material.opacity = u * 0.74;
-        b.coilB.material.opacity = u * 0.72;
+        b.coilA.material.opacity = u * 0.86;
+        b.coilB.material.opacity = u * 0.86;
       }
     }
 
@@ -7791,7 +8394,7 @@ export class VFXManager {
       if (pl.life <= 0) pl.mesh.visible = false;
       else {
         const u = pl.life / pl.maxLife;
-        pl.mesh.material.opacity = u * 0.58;
+        pl.mesh.material.opacity = u * 0.86;
         pl.mesh.scale.x = pl.baseScale * (0.7 + u * 0.35);
         pl.mesh.scale.z = pl.baseScale * (0.7 + u * 0.35);
       }
@@ -7806,7 +8409,7 @@ export class VFXManager {
         const u = Math.sin((sc.life / sc.maxLife) * Math.PI);
         const scChildren = sc.group.children;
         for (let ci = 0; ci < scChildren.length; ci++) {
-          ((scChildren[ci] as THREE.Sprite).material as THREE.SpriteMaterial).opacity = u * 0.78;
+          ((scChildren[ci] as THREE.Sprite).material as THREE.SpriteMaterial).opacity = u * 0.86;
         }
       }
     }
@@ -7821,7 +8424,7 @@ export class VFXManager {
         mg.group.scale.setScalar(0.5 + u * 0.75);
         const mgChildren = mg.group.children;
         for (let ci = 0; ci < mgChildren.length; ci++) {
-          ((mgChildren[ci] as THREE.Mesh).material as THREE.MeshBasicMaterial).opacity = (1 - u) * 0.74;
+          ((mgChildren[ci] as THREE.Mesh).material as THREE.MeshBasicMaterial).opacity = (1 - u) * 0.88;
         }
       }
     }
@@ -7836,7 +8439,7 @@ export class VFXManager {
         sg.group.scale.setScalar(sg.baseScale * (0.55 + u * 0.55));
         const sgChildren = sg.group.children;
         for (let ci = 0; ci < sgChildren.length; ci++) {
-          ((sgChildren[ci] as THREE.Mesh).material as THREE.MeshBasicMaterial).opacity = (1 - u) * 0.76;
+          ((sgChildren[ci] as THREE.Mesh).material as THREE.MeshBasicMaterial).opacity = (1 - u) * 0.88;
         }
       }
     }
@@ -7847,7 +8450,7 @@ export class VFXManager {
       if (th.life <= 0) th.mesh.visible = false;
       else {
         const u = th.life / th.maxLife;
-        th.mesh.material.opacity = u * 0.78;
+        th.mesh.material.opacity = u * 0.88;
         th.mesh.scale.x = 0.6 + u * 0.8;
         th.mesh.scale.y = 0.6 + u * 0.8;
       }
@@ -7901,7 +8504,7 @@ export class VFXManager {
       if (!dc.mesh.visible) continue;
       dc.life -= dt;
       if (dc.life <= 0) dc.mesh.visible = false;
-      else dc.mesh.material.opacity = (dc.life / dc.maxLife) * 0.88;
+      else dc.mesh.material.opacity = (dc.life / dc.maxLife) * 0.90;
     }
 
     for (const sc of this.spikeCrowns) {
@@ -7914,7 +8517,7 @@ export class VFXManager {
         const rise = u < 0.22 ? THREE.MathUtils.lerp(0.18, 1.15, u / 0.22) : THREE.MathUtils.lerp(1.15, 0.85, (u - 0.22) / 0.78);
         const radial = sc.baseScale * (0.65 + u * 0.72);
         sc.group.scale.set(radial, rise * sc.baseScale, radial);
-        const op = (1 - u) * 0.78;
+        const op = (1 - u) * 0.88;
         for (const sp of sc.spikes) sp.material.opacity = op;
       }
     }
@@ -7928,7 +8531,7 @@ export class VFXManager {
         const u = st.age / st.maxAge;
         const rad = st.startScale + u * st.maxRadius;
         st.mesh.scale.set(rad, rad, Math.max(0.35, 1 - u * 0.65));
-        st.mesh.material.opacity = (1 - u) * 0.78;
+        st.mesh.material.opacity = (1 - u) * 0.88;
       }
     }
 
@@ -7941,8 +8544,8 @@ export class VFXManager {
         const u = cr.life / cr.maxLife;
         cr.group.rotation.z += cr.spinSpeed * dt;
         cr.group.scale.addScalar(cr.growSpeed * dt);
-        cr.outer.material.opacity = u * 0.76;
-        cr.inner.material.opacity = u * 0.84;
+        cr.outer.material.opacity = u * 0.86;
+        cr.inner.material.opacity = u * 0.92;
       }
     }
 
@@ -7956,7 +8559,7 @@ export class VFXManager {
         const op = Math.min(0.92, u * 1.4);
         vt.leftSlab.material.opacity = op;
         vt.rightSlab.material.opacity = op;
-        vt.glowStrip.material.opacity = u * 0.56;
+        vt.glowStrip.material.opacity = u * 0.84;
       }
     }
 
@@ -7985,20 +8588,34 @@ export class VFXManager {
         const gx = fm.group.position.x;
         const gz = fm.group.position.z;
         const gy = fm.targetY - 0.35;
-        this.spawnPointLightFlash(gx, gy + 1.4, gz, 0xea580c, 6.8, 0.3, 15);
-        this.spawnCoreFlash(gx, gy + 0.8, gz, 0xfbbf24, 2.2, 0.16);
-        this.spawnShockwave(gx, gy + 0.18, gz, 0xdc2626, fm.radius * 1.4, 0.46);
-        this.spawnShockwave(gx, gy + 0.24, gz, 0xea580c, fm.radius, 0.36);
-        this.spawnDarkSpiderCracks(gx, gy, gz, 0xea580c, 3, Math.max(1.4, fm.radius * 0.52), 1.3);
-        this.spawnCracks(gx, gy, gz, 0xea580c, 6, 1.8, 1.1);
-        this.spawnPuffs(gx, gy + 0.5, gz, 0x1c1917, 7, 1.6, 2.0, 0.5, 1.8, 0.55, 0.72);
-        this.spawnSparks(gx, gy + 0.9, gz, 0xfbbf24, 18, 1.8, 12, 0.42);
+        this.spawnPointLightFlash(gx, gy + 1.4, gz, fm.secondaryHex, 6.8, 0.3, 15);
+        this.spawnCoreFlash(gx, gy + 0.8, gz, fm.coreHex, 2.2, 0.16);
+        this.spawnShockwave(gx, gy + 0.18, gz, fm.primaryHex, fm.radius * 1.4, 0.46);
+        this.spawnShockwave(gx, gy + 0.24, gz, fm.secondaryHex, fm.radius, 0.36);
+        this.spawnDarkSpiderCracks(gx, gy, gz, fm.secondaryHex, 3, Math.max(1.4, fm.radius * 0.52), 1.3);
+        this.spawnCracks(gx, gy, gz, fm.primaryHex, 6, 1.8, 1.1);
+        this.spawnPuffs(gx, gy + 0.5, gz, fm.smokeHex, 7, 1.6, 2.0, 0.5, 1.8, 0.55, 0.84);
+        this.spawnSparks(gx, gy + 0.9, gz, fm.coreHex, 18, 1.8, 12, 0.42);
       } else if (fm.age >= fm.duration + 0.18) {
         fm.group.visible = false;
       } else {
         const fadeOut = 1 - (fm.age - fm.duration) / 0.18;
         fm.fist.material.opacity = Math.max(0, fadeOut * 0.94);
-        fm.aura.material.opacity = Math.max(0, fadeOut * 0.64);
+        fm.aura.material.opacity = Math.max(0, fadeOut * 0.86);
+      }
+    }
+
+    for (const ec of this.emoteCalloutPool) {
+      if (!ec.sprite.visible) continue;
+      ec.life -= dt;
+      if (ec.life <= 0) {
+        ec.sprite.visible = false;
+      } else {
+        const u = 1 - ec.life / ec.maxLife;
+        ec.sprite.position.y = ec.startY + u * 0.55;
+        const pop = u < 0.14 ? 0.65 + (u / 0.14) * 0.45 : 1.1 - u * 0.12;
+        ec.sprite.scale.set(2.35 * pop, 0.78 * pop, 1);
+        ec.sprite.material.opacity = ec.life < 0.35 ? Math.max(0, ec.life / 0.35) : 1.0;
       }
     }
   }
@@ -8136,8 +8753,19 @@ export class VFXManager {
     this.npcBossTex?.dispose();
     Object.values(this.orbBadgeTexs).forEach((t) => t?.dispose());
     Object.values(this.itemBadgeTexs).forEach((t) => t?.dispose());
+    Object.values(this.chestBadgeTexs).forEach((t) => t?.dispose());
+    Object.values(this.gunBadgeTexs).forEach((t) => t?.dispose());
+    Object.values(this.emoteCalloutTextures).forEach((t) => t?.dispose());
     this.orbBadgeTexs = {};
     this.itemBadgeTexs = {};
+    this.chestBadgeTexs = {};
+    this.gunBadgeTexs = {};
+    this.emoteCalloutTextures = {};
+    for (const ec of this.emoteCalloutPool) {
+      this.scene.remove(ec.sprite);
+      (ec.sprite.material as THREE.Material).dispose();
+    }
+    this.emoteCalloutPool = [];
 
     this.scene.remove(this.aimDropLine);
     this.aimDropLine.material.dispose();
@@ -8267,6 +8895,26 @@ export class VFXManager {
       (vis.badgeSprite.material as THREE.Material).dispose();
     }
     this.itemDropPool = [];
+
+    for (const vis of this.supplyChestPool) {
+      this.scene.remove(vis.group);
+      vis.base.material.dispose();
+      vis.lid.material.dispose();
+      vis.ring.material.dispose();
+      vis.beacon.material.dispose();
+      (vis.badgeSprite.material as THREE.Material).dispose();
+    }
+    this.supplyChestPool = [];
+
+    for (const vis of this.gunDropPool) {
+      this.scene.remove(vis.group);
+      vis.body.material.dispose();
+      vis.barrel.material.dispose();
+      vis.ring.material.dispose();
+      vis.beacon.material.dispose();
+      (vis.badgeSprite.material as THREE.Material).dispose();
+    }
+    this.gunDropPool = [];
 
     for (const fm of this.fallingMeteors) {
       this.scene.remove(fm.group);

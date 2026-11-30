@@ -8,13 +8,14 @@ import {
   pointHitsStatic3D,
   resolveStatic3DCollisions,
 } from '../game/mapLogic.ts';
+import type { EmoteId } from './emotes.ts';
 
 export type FighterId = 'marjohn' | 'prime' | 'damen' | 'khen' | 'jm';
 export type SkinId = 'classic' | 'special' | 'ascended';
 export type MapId = 'shibuya' | 'meadow' | 'temple' | 'obsidian' | 'grassfield' | 'maze';
 export type DamagePhase = 'NORMAL' | 'DAMAGED' | 'SEVERELY DAMAGED' | 'CRITICAL' | 'DEFEATED';
 export type AbilitySlot = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
-export type RoomPhase = 'lobby' | 'countdown' | 'combat' | 'roundEnd' | 'victory';
+export type RoomPhase = 'lobby' | 'mapVote' | 'countdown' | 'combat' | 'roundEnd' | 'victory';
 export type MatchAwakeningPhase = 'PRE_AWAKENING' | 'ORBS_ACTIVE' | 'CUTSCENE' | 'AWAKENED_DUEL';
 export type CombatMoveType = 'strike' | 'grab' | 'parry';
 export type ActorActionState =
@@ -53,7 +54,7 @@ export type BattlefieldEventKind =
   | 'gravity'
   | 'hazard'
   | 'surge';
-export type GameModeId = 'classic' | 'raid_boss' | 'koth' | 'squad_clash' | 'sudden_death';
+export type GameModeId = 'classic' | 'raid_boss' | 'koth' | 'squad_clash' | 'sudden_death' | 'gun_supply_havoc';
 export type TeamId = 'alpha' | 'beta' | 'boss' | 'raiders';
 
 export interface GameModeSpec {
@@ -105,6 +106,14 @@ export const GAME_MODES: GameModeSpec[] = [
     badgeColor: '#f97316',
     description: 'Spawn 100% Awakened with 100% Domain Gauge and halved cooldowns inside an active shrinking storm ring!',
     playersHint: 'Max Chaos',
+  },
+  {
+    id: 'gun_supply_havoc',
+    name: 'Gun Supply Havoc',
+    shortLabel: 'GUN HAVOC',
+    badgeColor: '#10b981',
+    description: 'No regular skills or M1! Start with a tactical knife M1. Chests and weapon drops spawn around the map every 30s (Pistol, Shotgun, Assault Rifle, Sniper, Minigun, Bombs, Smoke & Flash).',
+    playersHint: 'Weapon Drops',
   },
 ];
 
@@ -225,7 +234,8 @@ export type ArenaZoneKind =
   | 'lavaPool'
   | 'sandRelic'
   | 'gravityVortex'
-  | 'cryoMist';
+  | 'cryoMist'
+  | 'smokeCloud';
 export type TelegraphKind = 'circle' | 'line' | 'cone';
 export type ChannelKind =
   | 'jm_kamehameha'
@@ -287,6 +297,15 @@ export interface ComboLinkSpec {
   bonusStagger: number;
 }
 
+export interface FighterRadarStats {
+  power: number; // 1-10
+  speed: number; // 1-10
+  defense: number; // 1-10
+  range: number; // 1-10
+  mobility: number; // 1-10
+  control: number; // 1-10
+}
+
 export interface FighterSpec {
   id: FighterId;
   name: string;
@@ -303,6 +322,7 @@ export interface FighterSpec {
     speed: number; // 1-10
     defense: number; // 1-10
   };
+  radarStats: FighterRadarStats;
   koStyle: EliminationStyle;
   passive: PassiveSpec;
   m1Combo: M1ComboSpec;
@@ -362,6 +382,38 @@ export interface PickupSpawn {
   onPodium?: boolean;
 }
 
+export type GunWeaponId =
+  | 'knife'
+  | 'pistol'
+  | 'shotgun'
+  | 'assault_rifle'
+  | 'sniper'
+  | 'minigun';
+
+export interface SupplyChestState {
+  id: string;
+  x: number;
+  y: number;
+  z: number;
+  tier: 1 | 2 | 3;
+  opened: boolean;
+  rewardGunId: Exclude<GunWeaponId, 'knife'>;
+  rewardItemKind?: TacticalItemKind | null;
+  fadeTimer: number;
+}
+
+export interface GunPickupDropState {
+  id: string;
+  gunId: Exclude<GunWeaponId, 'knife'>;
+  x: number;
+  y: number;
+  z: number;
+  active: boolean;
+  ammo: number;
+  colorHex: number;
+  magnetTargetId?: string | null;
+}
+
 export type TacticalItemKind =
   | 'shock_grenade'
   | 'cryo_capsule'
@@ -369,7 +421,10 @@ export type TacticalItemKind =
   | 'crimson_elixir'
   | 'gale_boots'
   | 'aegis_shard'
-  | 'zombie_summoner';
+  | 'zombie_summoner'
+  | 'frag_bomb'
+  | 'smoke_bomb'
+  | 'flashbang';
 
 export interface TacticalItemSpec {
   kind: TacticalItemKind;
@@ -456,12 +511,52 @@ export const ZOMBIE_SUMMONER_ITEM_SPEC: TacticalItemSpec = {
   colorHex: 0x10b981,
 };
 
+export const GUN_HAVOC_THROWABLES: TacticalItemSpec[] = [
+  {
+    kind: 'frag_bomb',
+    name: 'Frag Bomb',
+    shortLabel: 'FRAG BOMB',
+    category: 'throwable',
+    description: 'High-explosive blast dealing heavy AoE damage and shattering nearby cover.',
+    color: '#ef4444',
+    colorHex: 0xef4444,
+    range: 15.5,
+    radius: 5.2,
+  },
+  {
+    kind: 'smoke_bomb',
+    name: 'Smoke Bomb',
+    shortLabel: 'SMOKE BOMB',
+    category: 'throwable',
+    description: 'Deploys a dense smoke cloud for 7.5s that conceals fighters inside.',
+    color: '#64748b',
+    colorHex: 0x64748b,
+    range: 15.0,
+    radius: 5.8,
+  },
+  {
+    kind: 'flashbang',
+    name: 'Flashbang',
+    shortLabel: 'FLASHBANG',
+    category: 'throwable',
+    description: 'Blinds nearby enemies for 3.2s with a disorienting flash burst.',
+    color: '#fde047',
+    colorHex: 0xfde047,
+    range: 15.5,
+    radius: 6.0,
+  },
+];
+
 export const TACTICAL_ITEMS_BY_KIND: Record<TacticalItemKind, TacticalItemSpec> = {
   ...(Object.fromEntries(TACTICAL_ITEMS.map((item) => [item.kind, item])) as Record<
-    Exclude<TacticalItemKind, 'zombie_summoner'>,
+    Exclude<TacticalItemKind, 'zombie_summoner' | 'frag_bomb' | 'smoke_bomb' | 'flashbang'>,
     TacticalItemSpec
   >),
   zombie_summoner: ZOMBIE_SUMMONER_ITEM_SPEC,
+  ...(Object.fromEntries(GUN_HAVOC_THROWABLES.map((item) => [item.kind, item])) as Record<
+    'frag_bomb' | 'smoke_bomb' | 'flashbang',
+    TacticalItemSpec
+  >),
 };
 
 export interface ArenaItemDrop {
@@ -525,6 +620,7 @@ export const FIGHTERS: FighterSpec[] = [
     maxMana: 100,
     maxStamina: 100,
     stats: { power: 7, speed: 7, defense: 7 },
+    radarStats: { power: 7, speed: 7, defense: 7, range: 8, mobility: 8, control: 9 },
     koStyle: 'collapse',
     passive: {
       name: 'Gale Drift',
@@ -663,6 +759,7 @@ export const FIGHTERS: FighterSpec[] = [
     maxMana: 100,
     maxStamina: 100,
     stats: { power: 10, speed: 10, defense: 9 },
+    radarStats: { power: 10, speed: 8, defense: 10, range: 5, mobility: 6, control: 7 },
     koStyle: 'launch',
     passive: {
       name: 'Juggernaut Armor',
@@ -801,6 +898,7 @@ export const FIGHTERS: FighterSpec[] = [
     maxMana: 100,
     maxStamina: 100,
     stats: { power: 8, speed: 7, defense: 6 },
+    radarStats: { power: 8, speed: 7, defense: 6, range: 10, mobility: 7, control: 8 },
     koStyle: 'shatter',
     passive: {
       name: 'Quick-Draw Step',
@@ -938,6 +1036,7 @@ export const FIGHTERS: FighterSpec[] = [
     maxMana: 100,
     maxStamina: 100,
     stats: { power: 8, speed: 9, defense: 6 },
+    radarStats: { power: 8, speed: 9, defense: 6, range: 7, mobility: 10, control: 8 },
     koStyle: 'dissolve',
     passive: {
       name: 'Shadow Backstab',
@@ -1076,6 +1175,7 @@ export const FIGHTERS: FighterSpec[] = [
     maxMana: 100,
     maxStamina: 100,
     stats: { power: 9, speed: 9, defense: 7 },
+    radarStats: { power: 9, speed: 9, defense: 7, range: 8, mobility: 9, control: 8 },
     koStyle: 'collapse',
     passive: {
       name: 'Sky Flight',
@@ -1363,10 +1463,10 @@ export const FIGHTER_SKINS: Record<FighterId, Record<SkinId, FighterSkinMeta>> =
     },
     ascended: {
       id: 'ascended',
-      name: 'Celestial Archangel',
+      name: 'Yin & Yang Archangel',
       tierLabel: '★ ASCENDED',
-      tagline: 'Luminous white & gold robes, 6 animated feathered wings, rotating halo & Judgement Spear (5)',
-      accentColor: '#fde047',
+      tagline: 'Pure obsidian black and celestial white split, dual-toned wings, rotating Yin & Yang halo & Judgement Spear (5)',
+      accentColor: '#f8fafc',
     },
   },
 };
@@ -2286,6 +2386,7 @@ export interface TelegraphState {
   id: string;
   ownerId: string;
   fighterId: FighterId;
+  skinId?: SkinId;
   kind: TelegraphKind;
   x: number;
   y: number;
@@ -2410,6 +2511,13 @@ export interface ArenaActorState {
   dashCooldownMult?: number;
   permanentMaxHpStacks?: number;
   isNpcBoss?: boolean;
+  activeEmote?: EmoteId | null;
+  activeEmoteStartMs?: number;
+  gunId?: GunWeaponId;
+  gunAmmo?: number;
+  gunMaxAmmo?: number;
+  flashBlindTimer?: number;
+  inSmokeCloud?: boolean;
 }
 
 export interface AwakeningOrbState {
@@ -2478,7 +2586,12 @@ export interface ProjectileState {
     | 'jmBolt'
     | 'windBlade'
     | 'solarRailgun'
-    | 'tornadoVortex';
+    | 'tornadoVortex'
+    | 'gunBullet'
+    | 'pellet'
+    | 'rifleRound'
+    | 'sniperBeam'
+    | 'minigunRound';
   x: number;
   y: number;
   z: number;
@@ -2575,11 +2688,20 @@ export interface CombatEvent {
     | 'asuraSlam'
     | 'judgementSpearPulse'
     | 'cloneSwap'
-    | 'cloneSpawn';
+    | 'cloneSpawn'
+    | 'emoteStart'
+    | 'gunShot'
+    | 'sniperShot'
+    | 'chestOpen'
+    | 'bombExplode'
+    | 'flashbang'
+    | 'smokeDetonate'
+    | 'supplyDropWave';
   attackerId?: string;
   targetId?: string;
   fighterId?: FighterId;
   skinId?: SkinId;
+  emoteId?: EmoteId;
   x: number;
   y: number;
   z: number;
@@ -2631,6 +2753,9 @@ export interface RoomState {
   roundWinnerId: string | null;
   winnerId: string | null;
   mapVotes?: Record<string, MapId>;
+  mapVotePool?: MapId[];
+  mapVoteRemaining?: number;
+  mapVoteContext?: 'initial' | 'nextRound';
   players: RoomPlayer[];
 }
 
@@ -2666,6 +2791,7 @@ export interface ZombieState {
 export interface AbyssalCloneState {
   id: string;
   ownerId: string;
+  skinId?: SkinId;
   name: string;
   hp: number;
   maxHp: number;
@@ -2680,6 +2806,7 @@ export interface AbyssalCloneState {
 export interface JudgementSpearState {
   id: string;
   ownerId: string;
+  skinId?: SkinId;
   x: number;
   y: number;
   z: number;
@@ -2729,6 +2856,10 @@ export interface ArenaSnapshot {
   zombies?: ZombieState[];
   abyssalClones?: AbyssalCloneState[];
   judgementSpears?: JudgementSpearState[];
+  supplyChests?: SupplyChestState[];
+  gunDrops?: GunPickupDropState[];
+  nextSupplyDropIn?: number | null;
+  supplyWave?: number;
 }
 
 export interface RoomChatMessage {
@@ -2755,7 +2886,9 @@ export type ClientMessage =
   | { type: 'room:selectMap'; mapId: MapId }
   | { type: 'room:voteMap'; mapId: MapId }
   | { type: 'room:selectMode'; gameMode: GameModeId }
+  | { type: 'room:setRounds'; winsToWin: 1 | 2 | 3 }
   | { type: 'room:setReady'; ready: boolean }
+  | { type: 'room:startVote' }
   | { type: 'room:startNow' }
   | { type: 'room:rematch' }
   | { type: 'room:leave' }
@@ -2786,6 +2919,7 @@ export type ClientMessage =
   | { type: 'game:debug'; action: AwakeningDebugAction }
   | { type: 'game:useItem'; seq?: number; aimX?: number; aimZ?: number }
   | { type: 'game:npcDialogue'; choice: 'fight' | 'bye' }
+  | { type: 'game:emote'; emoteId: EmoteId | null }
   | {
       type: 'game:ability';
       seq?: number;

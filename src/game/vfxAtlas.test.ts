@@ -19,18 +19,18 @@ import {
   updateLightningRibbonGeometry,
 } from './vfxAtlas.ts';
 
-test('clampAdditiveOpacity enforces vibrant non-transparent bounds [0.36..0.86] and allowLower [0.18..0.86]', () => {
-  assert.equal(ADDITIVE_OPACITY_MIN, 0.36);
-  assert.equal(ADDITIVE_OPACITY_MAX, 0.86);
+test('clampAdditiveOpacity enforces vibrant 80-92% bounds [0.80..0.92] and allowLower [0.56..0.92]', () => {
+  assert.equal(ADDITIVE_OPACITY_MIN, 0.80);
+  assert.equal(ADDITIVE_OPACITY_MAX, 0.92);
 
-  assert.equal(clampAdditiveOpacity(0.95), 0.86);
-  assert.equal(clampAdditiveOpacity(0.8), 0.8);
-  assert.equal(clampAdditiveOpacity(0.58), 0.58);
-  assert.equal(clampAdditiveOpacity(0.1), 0.36);
-  assert.equal(clampAdditiveOpacity(0.24, true), 0.24);
-  assert.equal(clampAdditiveOpacity(0.02, true), 0.18);
-  assert.equal(clampAdditiveOpacity(0.9, true), 0.86);
-  assert.equal(clampAdditiveOpacity(Number.NaN), 0.36);
+  assert.equal(clampAdditiveOpacity(0.95), 0.92);
+  assert.equal(clampAdditiveOpacity(0.86), 0.86);
+  assert.equal(clampAdditiveOpacity(0.58), 0.80);
+  assert.equal(clampAdditiveOpacity(0.1), 0.80);
+  assert.equal(clampAdditiveOpacity(0.64, true), 0.64);
+  assert.equal(clampAdditiveOpacity(0.02, true), 0.56);
+  assert.equal(clampAdditiveOpacity(0.95, true), 0.92);
+  assert.equal(clampAdditiveOpacity(Number.NaN), 0.80);
 });
 
 test('createTaperedCrescentGeometry builds >= 32 segments that taper cleanly to sharp endpoints', () => {

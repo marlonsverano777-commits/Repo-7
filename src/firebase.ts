@@ -1,5 +1,5 @@
 import { initializeApp } from 'firebase/app';
-import { GoogleAuthProvider, getAuth } from 'firebase/auth';
+import { GoogleAuthProvider, browserLocalPersistence, getAuth, setPersistence } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 const configModules = import.meta.glob<{ default: Record<string, string> }>(
   '../firebase-applet-config.json',
@@ -50,6 +50,11 @@ export const db = app
   : null;
 
 export const auth = app ? getAuth(app) : null;
+
+export const persistenceReadyPromise: Promise<void> =
+  auth && typeof window !== 'undefined'
+    ? setPersistence(auth, browserLocalPersistence).catch(() => {})
+    : Promise.resolve();
 
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.addScope('email');

@@ -3,6 +3,7 @@ import {
   ArrowUp,
   Bomb,
   Coins,
+  Crosshair,
   Crown,
   Feather,
   Flame,
@@ -16,6 +17,7 @@ import {
   ShieldCheck,
   Skull,
   SlidersHorizontal,
+  Smile,
   Snowflake,
   Sparkles,
   Swords,
@@ -34,7 +36,9 @@ import {
   CombatMoveType,
   FIGHTER_BY_ID,
   FighterId,
+  GAME_MODES,
   GAME_MODE_BY_ID,
+  GameModeId,
   JM_SECRET_ABILITY,
   KoCause,
   MAP_BY_ID,
@@ -46,9 +50,17 @@ import {
   hasAscendedAbility,
   isJtinsullenTag,
 } from '../shared/gameData.ts';
+import { computePodiumStandings } from '../game/podiumScene.ts';
+import {
+  DEFAULT_EQUIPPED_EMOTES,
+  EmoteId,
+  MAX_EQUIPPED_EMOTES,
+} from '../shared/emotes.ts';
 import { soundEngine } from '../game/soundEngine.ts';
 import { AWAKENING_CONFIG, getAwakenedAbility } from '../shared/awakeningConfig.ts';
 import { DOMAIN_CONFIGS } from '../game/domainLogic.ts';
+import { resolveSkinVfxPalette } from '../shared/skinVfxPalettes.ts';
+import { getGunWeaponSpec, isGunHavocMode } from '../game/gunHavocLogic.ts';
 import { shouldViewerSeeActor } from '../game/mapLogic.ts';
 import {
   SKILL_HOLD_TIME_MS,
@@ -62,6 +74,7 @@ import {
 import type { CoinRewardBreakdown, UserAccount } from '../game/accountStore.ts';
 import type { CloudUserProfile } from '../game/firebaseUsers.ts';
 import { ArenaMinimap } from './ArenaMinimap.tsx';
+import { EmoteWheelOverlay, resolveEmoteWheelSlice } from './EmoteWheelOverlay.tsx';
 import { FullscreenControls } from './FullscreenControls.tsx';
 import { MusicToggleButton } from './MusicToggleButton.tsx';
 import { RoomChatBox } from './RoomChatBox.tsx';
@@ -72,6 +85,7 @@ import {
   HudControlId,
   resolveHudControlTransform,
 } from '../shared/hudLayout.ts';
+import type { QualityPreset } from '../game/perfConfig.ts';
 
 const LIGHT_TEXT_BY_FIGHTER: Record<FighterId, string> = {
   jm: '#b45309',
@@ -132,9 +146,15 @@ interface MobileCombatHUDProps {
   onTrainingConfig?: (cfg: Partial<TrainingConfig> & { resetDummyDps?: boolean }) => void;
   onDebugAction?: (action: AwakeningDebugAction) => void;
   onOpenAdminMonitor?: () => void;
+  onSelectMode?: (gameMode: GameModeId) => void;
+  onSetRounds?: (winsToWin: 1 | 2 | 3) => void;
   onRematch: () => void;
   onLeave: () => void;
   hudLayout?: CustomHudLayout | null;
+  equippedEmotes?: EmoteId[];
+  onEmote?: (emoteId: EmoteId | null) => void;
+  qualityPreset?: QualityPreset;
+  onChangeQualityPreset?: (preset: QualityPreset) => void;
 }
 
 const KO_CAUSE_LABELS: Record<KoCause, string> = {
@@ -168,7 +188,17 @@ function getAbilitySpec(fighterId: FighterId, slot: AbilitySlot, awakened = fals
   return FIGHTER_BY_ID[fighterId].abilities[fallbackIdx] ?? FIGHTER_BY_ID[fighterId].abilities[0];
 }
 
-function getPassiveSummary(actor: ArenaActorState): { label: string; active: boolean } {
+function getPassiveSummary(actor: ArenaActorState, isGunHavoc = false): { label: string; active: boolean } {
+  if (isGunHavoc) {
+    const gSpec = getGunWeaponSpec(actor.gunId);
+    if (gSpec.isMelee || (actor.gunAmmo ?? 0) <= 0) {
+      return { label: 'KNIFE · LOOT CHESTS', active: true };
+    }
+    return {
+      label: `${gSpec.shortLabel} ${actor.gunAmmo ?? 0}/${actor.gunMaxAmmo ?? gSpec.maxAmmo}`,
+      active: true,
+    };
+  }
   if (actor.fighterId === 'jm') {
     if (actor.isFlying) {
       return { label: `SKY FLIGHT ${(actor.flightRemaining ?? 0).toFixed(1)}s`, active: true };
@@ -249,9 +279,15 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
   onTrainingConfig,
   onDebugAction,
   onOpenAdminMonitor,
+  onSelectMode,
+  onSetRounds,
   onRematch,
   onLeave,
   hudLayout = null,
+  equippedEmotes = DEFAULT_EQUIPPED_EMOTES,
+  onEmote,
+  qualityPreset = 'auto',
+  onChangeQualityPreset,
 }) => {
   const [muted, setMuted] = useState(soundEngine.muted);
   const [hpShakeKey, setHpShakeKey] = useState<number>(0);
@@ -261,6 +297,10 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
   const [hudScale, setHudScale] = useState(1);
   const [npcByeDismissed, setNpcByeDismissed] = useState(false);
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
+  const [victoryDetailsOpen, setVictoryDetailsOpen] = useState(false);
+  const [emoteWheelOpen, setEmoteWheelOpen] = useState(false);
+  const [emoteWheelMode, setEmoteWheelMode] = useState<'hold' | 'tap'>('tap');
+  const [hoveredEmoteSlice, setHoveredEmoteSlice] = useState<number | null>(null);
   const lastCountdownStepRef = useRef<number | null>(null);
   const prevPhaseRef = useRef<RoomState['phase']>(room.phase);
   const [aimOverlay, setAimOverlay] = useState<{
@@ -347,13 +387,17 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
   const myActor = snapshot?.actors.find((a) => a.playerId === playerId) ?? null;
   const dummyActor = snapshot?.actors.find((a) => a.isDummy) ?? null;
   const mySpec = myActor ? FIGHTER_BY_ID[myActor.fighterId] : FIGHTER_BY_ID.jm;
+  const isGunHavoc = isGunHavocMode(snapshot?.gameMode ?? room.gameMode);
+  const myGunSpec = getGunWeaponSpec(myActor?.gunId);
   const showSecretSolar = Boolean(
-    myActor && myActor.fighterId === 'jm' && isJtinsullenTag(myActor.name)
+    !isGunHavoc && myActor && myActor.fighterId === 'jm' && isJtinsullenTag(myActor.name)
   );
-  const showAscendedAbility = Boolean(myActor && hasAscendedAbility(myActor.skinId));
+  const showAscendedAbility = Boolean(!isGunHavoc && myActor && hasAscendedAbility(myActor.skinId));
 
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
+  const isGunHavocRef = useRef(isGunHavoc);
+  isGunHavocRef.current = isGunHavoc;
   const targetIdRef = useRef(targetId);
   targetIdRef.current = targetId;
   const lockOnEnabledRef = useRef(lockOnEnabled);
@@ -396,6 +440,26 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
   onDomainActivateRef.current = onDomainActivate;
   const onDomainClashMashRef = useRef(onDomainClashMash);
   onDomainClashMashRef.current = onDomainClashMash;
+  const normalizedEquippedEmotes: EmoteId[] = Array.from(
+    { length: MAX_EQUIPPED_EMOTES },
+    (_, i) => equippedEmotes[i] ?? DEFAULT_EQUIPPED_EMOTES[i]
+  );
+  const equippedEmotesRef = useRef<EmoteId[]>(normalizedEquippedEmotes);
+  equippedEmotesRef.current = normalizedEquippedEmotes;
+  const onEmoteRef = useRef(onEmote);
+  onEmoteRef.current = onEmote;
+  const emoteWheelOpenRef = useRef(emoteWheelOpen);
+  const emoteWheelModeRef = useRef(emoteWheelMode);
+  const hoveredEmoteSliceRef = useRef<number | null>(hoveredEmoteSlice);
+  useEffect(() => {
+    emoteWheelOpenRef.current = emoteWheelOpen;
+  }, [emoteWheelOpen]);
+  useEffect(() => {
+    emoteWheelModeRef.current = emoteWheelMode;
+  }, [emoteWheelMode]);
+  useEffect(() => {
+    hoveredEmoteSliceRef.current = hoveredEmoteSlice;
+  }, [hoveredEmoteSlice]);
 
   // Live DOM updates for FPS / Frame Time / Ping badge (zero 500ms React tree re-renders)
   useEffect(() => {
@@ -434,7 +498,7 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
     prevHpRef.current = myActor.hp;
   }, [myActor?.hp]);
 
-  // Play escalating countdown ticks (5-4-3-2-1) and fightHorn on combat start
+  // Play escalating countdown ticks (5-4-3-2-1), fightHorn on combat start, and victory fanfare on roundEnd
   useEffect(() => {
     if (room.phase === 'countdown') {
       const step = computeCountdownStep(room.countdown);
@@ -445,8 +509,14 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
     } else if (room.phase === 'combat' && prevPhaseRef.current === 'countdown') {
       lastCountdownStepRef.current = null;
       soundEngine.play('fightHorn');
+    } else if (room.phase === 'roundEnd' && prevPhaseRef.current !== 'roundEnd') {
+      lastCountdownStepRef.current = null;
+      soundEngine.play('victory');
     } else if (room.phase !== 'combat') {
       lastCountdownStepRef.current = null;
+    }
+    if (room.phase !== 'victory') {
+      setVictoryDetailsOpen(false);
     }
     prevPhaseRef.current = room.phase;
   }, [room.phase, room.countdown]);
@@ -702,6 +772,8 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
     if (kbAimRef.current?.timer) clearTimeout(kbAimRef.current.timer);
     kbAimRef.current = null;
     kbItemAimRef.current = null;
+    setEmoteWheelOpen(false);
+    setHoveredEmoteSlice(null);
     cancelActiveAim();
     if (sendNeutral) {
       onMoveInput(0, 0);
@@ -834,12 +906,7 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
             aimZ: coords.aimZ,
             radius: coords.ab.aimRadius ?? 3.0,
             range: coords.aimRange,
-            colorHex:
-              ka.slot === 5
-                ? 0xfacc15
-                : ka.slot === 7
-                ? 0xf59e0b
-                : FIGHTER_BY_ID[coords.actor.fighterId].hex,
+            colorHex: resolveSkinVfxPalette(coords.actor.fighterId, coords.actor.skinId).additiveHex,
           };
         }
         if (
@@ -964,12 +1031,7 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
           aimZ: initAimZ,
           radius: init.ab.aimRadius ?? 3.0,
           range: init.aimRange,
-          colorHex:
-            slot === 5
-              ? 0xfacc15
-              : slot === 7
-              ? 0xf59e0b
-              : FIGHTER_BY_ID[init.actor.fighterId].hex,
+          colorHex: resolveSkinVfxPalette(init.actor.fighterId, init.actor.skinId).additiveHex,
         };
       }
 
@@ -1023,12 +1085,62 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
       }
     };
 
+    const closeEmoteWheel = () => {
+      if (emoteWheelOpenRef.current) {
+        emoteWheelOpenRef.current = false;
+        setEmoteWheelOpen(false);
+        setHoveredEmoteSlice(null);
+      }
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       const activeTag = (document.activeElement?.tagName || '').toLowerCase();
       if (activeTag === 'input' || activeTag === 'textarea') return;
       if (e.repeat) return;
       keysPressed.current.add(e.code);
       if (room.phase !== 'combat') return;
+
+      if (e.code === 'KeyT') {
+        e.preventDefault();
+        const actor = myActorRef.current;
+        if (
+          !actor ||
+          actor.isKO ||
+          snapshotRef.current?.awakeningPhase === 'CUTSCENE'
+        ) {
+          return;
+        }
+        soundEngine.unlock();
+        soundEngine.play('uiClick');
+        emoteWheelModeRef.current = 'hold';
+        setEmoteWheelMode('hold');
+        setHoveredEmoteSlice(null);
+        hoveredEmoteSliceRef.current = null;
+        emoteWheelOpenRef.current = true;
+        setEmoteWheelOpen(true);
+        return;
+      }
+
+      if (
+        emoteWheelOpenRef.current &&
+        (e.code === 'Digit1' ||
+          e.code === 'Digit2' ||
+          e.code === 'Digit3' ||
+          e.code === 'Digit4' ||
+          e.code === 'Digit5' ||
+          e.code === 'Digit6')
+      ) {
+        e.preventDefault();
+        const idx = Number(e.code.replace('Digit', '')) - 1;
+        const chosen = equippedEmotesRef.current[idx];
+        closeEmoteWheel();
+        if (chosen) {
+          soundEngine.unlock();
+          onEmoteRef.current?.(chosen);
+        }
+        return;
+      }
+
       if (
         e.code === 'KeyW' ||
         e.code === 'KeyA' ||
@@ -1039,10 +1151,12 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
         e.code === 'ArrowLeft' ||
         e.code === 'ArrowRight'
       ) {
+        closeEmoteWheel();
         computeAndSendRef.current();
       }
 
       if (clashInvolvesMe && activeClash && !myClashChoice) {
+        closeEmoteWheel();
         if (e.code === 'KeyJ') {
           onClashPick(activeClash.id, 'strike');
           return;
@@ -1058,17 +1172,22 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
       }
 
       if (e.code === 'Escape') {
+        closeEmoteWheel();
         cancelActiveAim();
       } else if (e.code === 'KeyV') {
         e.preventDefault();
+        closeEmoteWheel();
+        if (isGunHavocRef.current) return;
         const dc = snapshotRef.current?.activeDomainClash;
         if (!dc || (dc.p1Id !== playerId && dc.p2Id !== playerId)) {
           onDomainActivateRef.current?.();
         }
       } else if (e.code === 'Space') {
         e.preventDefault();
+        closeEmoteWheel();
         onJump();
       } else if (e.code === 'KeyE') {
+        closeEmoteWheel();
         const actor = myActorRef.current;
         if (!actor || actor.isKO || !actor.heldItem) return;
         if ((actor.itemCooldown ?? 0) > 0.05) {
@@ -1106,6 +1225,8 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
           };
         }
       } else if (e.code === 'KeyR') {
+        closeEmoteWheel();
+        if (isGunHavocRef.current) return;
         if (myActorRef.current?.fighterId === 'jm') {
           onToggleFlight();
         } else if (myActorRef.current?.awakened) {
@@ -1113,11 +1234,14 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
         }
       } else if (e.code === 'KeyQ') {
         e.preventDefault();
+        closeEmoteWheel();
         // Keep any held skill aim active so players can Dash mid-aim!
         onDash();
       } else if (e.code === 'KeyJ') {
+        closeEmoteWheel();
         triggerM1Ref.current(e.shiftKey);
       } else if (e.code === 'KeyG') {
+        closeEmoteWheel();
         if (snapshotRef.current?.activeHeadlock) {
           const hl = snapshotRef.current.activeHeadlock;
           if (hl.grabberId === playerId || hl.victimId === playerId) {
@@ -1128,28 +1252,60 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
         }
         onGrab();
       } else if (e.code === 'KeyF') {
+        closeEmoteWheel();
         onBlockHoldChange(true);
         onCastAbilityRef.current(1);
       } else if (e.code === 'Digit1') {
+        if (isGunHavocRef.current) return;
         startKeyboardAimOrCast(2, e.code);
       } else if (e.code === 'Digit2') {
+        if (isGunHavocRef.current) return;
         startKeyboardAimOrCast(3, e.code);
       } else if (e.code === 'Digit3') {
+        if (isGunHavocRef.current) return;
         startKeyboardAimOrCast(4, e.code);
       } else if (e.code === 'Digit4') {
+        if (isGunHavocRef.current) return;
         if (myActorRef.current?.awakened) {
           startKeyboardAimOrCast(6, e.code);
         } else if (showSecretSolarRef.current) {
           startKeyboardAimOrCast(5, e.code);
         }
       } else if (e.code === 'KeyO' && showSecretSolarRef.current) {
+        if (isGunHavocRef.current) return;
+        closeEmoteWheel();
         startKeyboardAimOrCast(5, e.code);
       } else if (e.code === 'Digit5' && showAscendedAbilityRef.current) {
+        if (isGunHavocRef.current) return;
         startKeyboardAimOrCast(7, e.code);
+      }
+    };
+    const onPointerMoveWheel = (e: PointerEvent) => {
+      if (!emoteWheelOpenRef.current) return;
+      const dx = e.clientX - window.innerWidth / 2;
+      const dy = e.clientY - window.innerHeight / 2;
+      const slice = resolveEmoteWheelSlice(dx, dy, MAX_EQUIPPED_EMOTES);
+      if (slice !== hoveredEmoteSliceRef.current) {
+        hoveredEmoteSliceRef.current = slice;
+        setHoveredEmoteSlice(slice);
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
       keysPressed.current.delete(e.code);
+      if (e.code === 'KeyT') {
+        if (emoteWheelOpenRef.current && emoteWheelModeRef.current === 'hold') {
+          const slice = hoveredEmoteSliceRef.current;
+          closeEmoteWheel();
+          if (slice !== null) {
+            const chosen = equippedEmotesRef.current[slice];
+            if (chosen) {
+              soundEngine.unlock();
+              onEmoteRef.current?.(chosen);
+            }
+          }
+        }
+        return;
+      }
       if (
         e.code === 'KeyW' ||
         e.code === 'KeyA' ||
@@ -1179,22 +1335,25 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
         }
       }
       if (
-        e.code === 'Digit1' ||
-        e.code === 'Digit2' ||
-        e.code === 'Digit3' ||
-        e.code === 'Digit5' ||
-        e.code === 'KeyO' ||
-        e.code === 'Digit4' ||
-        (e.code === 'KeyR' && myActorRef.current?.fighterId !== 'jm')
+        !isGunHavocRef.current &&
+        (e.code === 'Digit1' ||
+          e.code === 'Digit2' ||
+          e.code === 'Digit3' ||
+          e.code === 'Digit5' ||
+          e.code === 'KeyO' ||
+          e.code === 'Digit4' ||
+          (e.code === 'KeyR' && myActorRef.current?.fighterId !== 'jm'))
       ) {
         releaseKeyboardAim(e.code);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('pointermove', onPointerMoveWheel, { passive: true });
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('pointermove', onPointerMoveWheel);
     };
   }, [
     room.phase,
@@ -1215,6 +1374,11 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
 
   const handleJoyDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    if (emoteWheelOpenRef.current) {
+      emoteWheelOpenRef.current = false;
+      setEmoteWheelOpen(false);
+      setHoveredEmoteSlice(null);
+    }
     if (joyPointerId.current !== null) return;
     soundEngine.unlock();
     try {
@@ -1321,12 +1485,7 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
         aimZ: g.aimZ,
         radius: ab.aimRadius ?? 3.0,
         range: aimRange,
-        colorHex:
-          g.slot === 5
-            ? 0xfacc15
-            : g.slot === 7
-            ? 0xf59e0b
-            : FIGHTER_BY_ID[actor.fighterId].hex,
+        colorHex: resolveSkinVfxPalette(actor.fighterId, actor.skinId).additiveHex,
       };
     }
   };
@@ -1393,8 +1552,7 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
           aimZ: g.aimZ,
           radius: ab.aimRadius ?? 3.0,
           range: ab.aimRange ?? 8.5,
-          colorHex:
-            slot === 5 ? 0xfacc15 : slot === 7 ? 0xf59e0b : FIGHTER_BY_ID[actor.fighterId].hex,
+          colorHex: resolveSkinVfxPalette(actor.fighterId, actor.skinId).additiveHex,
         };
       }
     };
@@ -1631,7 +1789,7 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
   const myMpPct = myActor ? Math.max(0, Math.min(100, (myActor.mana / myActor.maxMana) * 100)) : 100;
   const myStamPct = myActor ? Math.max(0, Math.min(100, (myActor.stamina / myActor.maxStamina) * 100)) : 100;
   const myStagPct = myActor ? Math.max(0, Math.min(100, myActor.stagger)) : 0;
-  const passiveInfo = myActor ? getPassiveSummary(myActor) : null;
+  const passiveInfo = myActor ? getPassiveSummary(myActor, isGunHavoc) : null;
   const battleEvent = snapshot?.battleEvent ?? null;
 
   const isFourHitCombo =
@@ -1641,30 +1799,60 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
       ? ((myActor.comboStep % 4) + 1) as 1 | 2 | 3 | 4
       : 1
     : 1;
-  const m1ActiveName =
-    myActor?.fighterId === 'jm' && myActor.isFlying
-      ? 'BOLT'
-      : mySpec.m1Combo.stepNames[(m1NextStep - 1) % mySpec.m1Combo.stepNames.length].split(' ')[0];
-  const m1SubLabel =
-    myActor?.fighterId === 'jm' && myActor.isFlying
-      ? 'AIR BOLT · SWIPE'
-      : myActor?.fighterId === 'marjohn'
-      ? 'TORNADO · SWIPE'
-      : myActor?.fighterId === 'damen'
-      ? '0.8s · SWIPE'
-      : m1NextStep === 4
-      ? 'FINISHER 4/4'
-      : `HIT ${m1NextStep}/4`;
+  const m1ActiveName = isGunHavoc
+    ? myGunSpec.shortLabel
+    : myActor?.fighterId === 'jm' && myActor.isFlying
+    ? 'BOLT'
+    : mySpec.m1Combo.stepNames[(m1NextStep - 1) % mySpec.m1Combo.stepNames.length].split(' ')[0];
+  const m1SubLabel = isGunHavoc
+    ? myGunSpec.isMelee
+      ? 'MELEE · SLASH'
+      : `${myActor?.gunAmmo ?? 0}/${myGunSpec.maxAmmo} AMMO`
+    : myActor?.fighterId === 'jm' && myActor.isFlying
+    ? 'AIR BOLT · SWIPE'
+    : myActor?.fighterId === 'marjohn'
+    ? 'TORNADO · SWIPE'
+    : myActor?.fighterId === 'damen'
+    ? '0.8s · SWIPE'
+    : m1NextStep === 4
+    ? 'FINISHER 4/4'
+    : `HIT ${m1NextStep}/4`;
 
   const comboHits = myActor?.comboCount ?? 0;
   const comboMultiplier = 1 + Math.min(1.5, comboHits * 0.1);
   const comboTimeLeft = myActor?.comboResetRemaining ?? 0;
   const comboTimerPct = comboHits > 0 ? Math.max(0, Math.min(100, (comboTimeLeft / 2.0) * 100)) : 0;
   const isFrenzyMode = Boolean(myActor?.frenzyInside || myActor?.primeDomainBuff);
+  const roundWinnerActor = room.roundWinnerId
+    ? actors.find((a) => a.playerId === room.roundWinnerId) ?? null
+    : null;
   const roundWinnerPlayer = room.roundWinnerId
     ? room.players.find((p) => p.playerId === room.roundWinnerId) ?? null
     : null;
-  const nextMapSpec = MAP_BY_ID[room.mapId];
+  const roundStandings = (() => {
+    const arenaContenders = actors.filter((a) => !a.isDummy && !a.isNpcBoss);
+    if (arenaContenders.length > 0) {
+      return [...arenaContenders]
+        .sort((a, b) => b.wins - a.wins || b.kills - a.kills || b.damageDealt - a.damageDealt)
+        .map((a) => ({
+          id: a.playerId,
+          name: a.name,
+          fighterId: a.fighterId,
+          wins: a.wins,
+          kills: a.kills,
+        }));
+    }
+    return [...room.players]
+      .sort((a, b) => b.wins - a.wins)
+      .map((p) => ({
+        id: p.playerId,
+        name: p.name,
+        fighterId: p.fighterId,
+        wins: p.wins,
+        kills: 0,
+      }));
+  })();
+  const podiumStandings = computePodiumStandings(actors, room.winnerId);
   const matchTime = snapshot?.matchTime ?? 0;
   const stormActive = Boolean(snapshot?.stormActive);
   const stormRadius = snapshot?.stormRadius ?? MAP_BY_ID[room.mapId].arenaRadius;
@@ -1676,7 +1864,7 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
       !myActor.isKO &&
       Math.hypot(myActor.x - stormCenterX, myActor.z - stormCenterZ) > stormRadius
   );
-  const ringInSec = Math.max(0, Math.ceil(60 - matchTime));
+  const ringInSec = Math.max(0, Math.ceil((isGunHavoc ? 150 : 60) - matchTime));
   const ringCountdownLabel = `${Math.floor(ringInSec / 60)}:${String(ringInSec % 60).padStart(2, '0')}`;
   const nonDummyCount = actors.filter((a) => !a.isDummy).length;
   const initialActors = snapshot?.initialActorCount ?? nonDummyCount;
@@ -1702,16 +1890,61 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
         : `${Math.floor(orbCountdownSec / 60)}:${String(Math.floor(orbCountdownSec) % 60).padStart(2, '0')}`
       : null;
   const isCutsceneActive = room.phase === 'combat' && snapshot?.awakeningPhase === 'CUTSCENE';
+  const hasCustomHud = Boolean(hudLayout?.customized);
+  const getCustomStyle = (id: HudControlId, baseZ = 26): React.CSSProperties | undefined => {
+    if (!hasCustomHud) return undefined;
+    const t = resolveHudControlTransform(hudLayout, id);
+    return {
+      position: 'fixed',
+      left: `${t.xPct}%`,
+      top: `${t.yPct}%`,
+      right: 'auto',
+      bottom: 'auto',
+      transform: `translate(-50%, -50%) scale(${(t.scale * hudScale).toFixed(3)})`,
+      opacity: t.opacity,
+      zIndex: baseZ,
+    };
+  };
 
   return (
     <div
       onContextMenu={(e) => e.preventDefault()}
-      className={`fixed inset-0 w-full h-[100dvh] z-10 pointer-events-none select-none overflow-hidden flex-col justify-between ${
+      className={`fixed inset-0 w-full h-full z-10 pointer-events-none select-none overflow-hidden flex-col justify-between ${
         isNarrowPortrait || isCompactScreen ? 'p-1' : 'p-1.5 sm:p-3'
       } safe-area-pad ${
         isCutsceneActive ? 'hidden' : 'flex'
       }`}
     >
+      {/* Customized Floating Arena Minimap (moved outside top-left flex container so fixed 1:1 coords match HudCustomizerModal) */}
+      {hasCustomHud && snapshot && (
+        <div
+          data-testid="custom-minimap-wrapper"
+          className="pointer-events-auto"
+          style={getCustomStyle('minimap', 27)}
+        >
+          <ArenaMinimap
+            mapId={room.mapId}
+            gameMode={snapshot.gameMode}
+            playerId={playerId}
+            targetId={targetId}
+            actors={snapshot.actors}
+            obstacles={snapshot.obstacles}
+            pickups={snapshot.pickups}
+            awakeningOrbs={snapshot.awakeningOrbs ?? []}
+            supplyChests={snapshot.supplyChests ?? []}
+            gunDrops={snapshot.gunDrops ?? []}
+            kothZone={snapshot.kothZone ?? null}
+            activeDomain={activeDomain}
+            castingDomain={castingDomain}
+            stormActive={stormActive}
+            stormRadius={stormRadius}
+            stormCenterX={stormCenterX}
+            stormCenterZ={stormCenterZ}
+            compact={isNarrowPortrait || isCompactScreen}
+          />
+        </div>
+      )}
+
       {/* AWAKENED SUBTLE SCREEN-EDGE AURA VIGNETTE */}
       {myActor?.awakened && !myActor.isKO && (
         <div
@@ -1719,7 +1952,7 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
           aria-hidden="true"
           className="fixed inset-0 z-15 pointer-events-none animate-awakening-vignette"
           style={{
-            boxShadow: `inset 0 0 72px 10px ${AWAKENING_CONFIG.AWAKENED_KITS[myActor.fighterId].auraPrimaryCss}55`,
+            boxShadow: `inset 0 0 72px 10px ${resolveSkinVfxPalette(myActor.fighterId, myActor.skinId).primaryCss}55`,
           }}
         />
       )}
@@ -1751,6 +1984,7 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
 
       {/* EDGE-OF-SCREEN AWAKENING ORB DIRECTIONAL ARROW INDICATORS */}
       {room.phase === 'combat' &&
+        !isGunHavoc &&
         snapshot?.awakeningPhase !== 'CUTSCENE' &&
         orbIndicators.map((ind) =>
           ind.onScreen ? null : (
@@ -1772,6 +2006,18 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
             </div>
           )
         )}
+
+      {/* FLASHBANG WHITEOUT OVERLAY */}
+      {(myActor?.flashBlindTimer ?? 0) > 0.05 && (
+        <div
+          data-testid="flashbang-overlay"
+          aria-hidden="true"
+          className="fixed inset-0 z-35 pointer-events-none bg-white transition-opacity duration-100"
+          style={{
+            opacity: Math.min(0.94, Math.max(0.15, ((myActor?.flashBlindTimer ?? 0) / 2.2) * 0.94)),
+          }}
+        />
+      )}
 
       {/* STORM ZONE OUTSIDE-RING RED EDGE WARNING */}
       {outsideStorm && (
@@ -1838,8 +2084,8 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
           className="flex items-start gap-1.5 sm:gap-2 shrink-0 min-w-0 pointer-events-auto origin-top-left"
           style={{ transform: `scale(${Math.min(1, hudScale)})` }}
         >
-          {/* Top-Left Live Tactical Minimap */}
-          {snapshot && (
+          {/* Top-Left Live Tactical Minimap (when default HUD) */}
+          {!hasCustomHud && snapshot && (
             <ArenaMinimap
               mapId={room.mapId}
               gameMode={snapshot.gameMode}
@@ -1849,6 +2095,8 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
               obstacles={snapshot.obstacles}
               pickups={snapshot.pickups}
               awakeningOrbs={snapshot.awakeningOrbs ?? []}
+              supplyChests={snapshot.supplyChests ?? []}
+              gunDrops={snapshot.gunDrops ?? []}
               kothZone={snapshot.kothZone ?? null}
               activeDomain={activeDomain}
               castingDomain={castingDomain}
@@ -1971,6 +2219,7 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
                   myActor.parryWindow ||
                   myActor.shieldActive ||
                   myActor.stealthed ||
+                  myActor.inSmokeCloud ||
                   myActor.inWater ||
                   myActor.inLava ||
                   myActor.insideBuildingId ||
@@ -2028,6 +2277,14 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
                         className="px-1 rounded bg-emerald-600 text-white font-display font-bold text-[8px]"
                       >
                         STEALTH
+                      </span>
+                    )}
+                    {myActor.inSmokeCloud && (
+                      <span
+                        data-testid="smoke-status-badge"
+                        className="px-1 rounded bg-slate-700 text-slate-100 font-display font-bold text-[8px]"
+                      >
+                        SMOKE
                       </span>
                     )}
                     {myActor.inWater && (
@@ -2159,30 +2416,32 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
                   )}
                 </div>
 
-                {/* Domain Expansion Meter (slim bar on mobile, labeled on desktop) */}
-                <div className="mt-1 flex items-center gap-1 text-[8px]">
-                  <span className="hidden lg:inline text-purple-700 font-bold shrink-0">DOM</span>
-                  <div className="h-1 lg:h-1.5 flex-1 bg-slate-200 rounded-full overflow-hidden border border-purple-300/60">
-                    <div
-                      className={`h-full w-full origin-left transition-transform duration-100 ${
-                        (myActor.domainGauge ?? 0) >= 100
-                          ? 'bg-gradient-to-r from-purple-500 via-fuchsia-400 to-amber-300'
-                          : 'bg-purple-500'
+                {/* Domain Expansion Meter (hidden in Gun Supply Havoc) */}
+                {!isGunHavoc && (
+                  <div className="mt-1 flex items-center gap-1 text-[8px]">
+                    <span className="hidden lg:inline text-purple-700 font-bold shrink-0">DOM</span>
+                    <div className="h-1 lg:h-1.5 flex-1 bg-slate-200 rounded-full overflow-hidden border border-purple-300/60">
+                      <div
+                        className={`h-full w-full origin-left transition-transform duration-100 ${
+                          (myActor.domainGauge ?? 0) >= 100
+                            ? 'bg-gradient-to-r from-purple-500 via-fuchsia-400 to-amber-300'
+                            : 'bg-purple-500'
+                        }`}
+                        style={{
+                          transform: `scaleX(${Math.max(0, Math.min(100, myActor.domainGauge ?? 0)) / 100})`,
+                        }}
+                      />
+                    </div>
+                    <span
+                      data-testid="domain-gauge-text"
+                      className={`hidden lg:inline font-mono-num font-bold shrink-0 ${
+                        (myActor.domainGauge ?? 0) >= 100 ? 'text-purple-700' : 'text-slate-700'
                       }`}
-                      style={{
-                        transform: `scaleX(${Math.max(0, Math.min(100, myActor.domainGauge ?? 0)) / 100})`,
-                      }}
-                    />
+                    >
+                      {Math.round(myActor.domainGauge ?? 0)}%
+                    </span>
                   </div>
-                  <span
-                    data-testid="domain-gauge-text"
-                    className={`hidden lg:inline font-mono-num font-bold shrink-0 ${
-                      (myActor.domainGauge ?? 0) >= 100 ? 'text-purple-700' : 'text-slate-700'
-                    }`}
-                  >
-                    {Math.round(myActor.domainGauge ?? 0)}%
-                  </span>
-                </div>
+                )}
               </div>
 
               {/* Persistent Combo Counter Widget */}
@@ -2380,7 +2639,7 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
               onSendMessage={onSendChat}
             />
 
-            {/* Compact Mobile Tools / Audio / Fullscreen / Training Drawer Toggle */}
+            {/* Compact Tools / Audio / Fullscreen / Graphics / Training Drawer Toggle */}
             <button
               type="button"
               data-testid="mobile-tools-btn"
@@ -2389,7 +2648,7 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
                 soundEngine.play('uiClick');
                 setMobileToolsOpen((prev) => !prev);
               }}
-              title="Tools & Settings"
+              title="Menu & Graphics Settings"
               className="lg:hidden ui-interactive min-h-[34px] px-2.5 rounded-lg bg-white/95 hover:bg-slate-100 border border-slate-300 text-slate-800 flex items-center gap-1 cursor-pointer shadow-xs text-[10px] font-display font-bold"
             >
               <SlidersHorizontal className="w-3.5 h-3.5 text-slate-700" />
@@ -2397,6 +2656,37 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
             </button>
 
             <div className="hidden lg:flex items-center gap-1.5">
+              {onChangeQualityPreset && (
+                <div
+                  role="group"
+                  aria-label="Graphics Quality"
+                  className="ui-interactive flex items-center gap-0.5 p-0.5 rounded-lg bg-white/95 border border-slate-300 shadow-xs"
+                >
+                  {(['auto', 'low', 'medium', 'high'] as const).map((preset) => {
+                    const active = qualityPreset === preset;
+                    const label = preset === 'medium' ? 'Med' : preset.charAt(0).toUpperCase() + preset.slice(1);
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        data-testid={`quality-preset-${preset}`}
+                        onClick={() => {
+                          soundEngine.unlock();
+                          soundEngine.play('uiSelect');
+                          onChangeQualityPreset(preset);
+                        }}
+                        className={`min-h-[30px] px-2 rounded-md text-[10px] font-display font-bold transition cursor-pointer whitespace-nowrap ${
+                          active
+                            ? 'bg-slate-900 text-amber-300 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-950 hover:bg-slate-100'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
               <FullscreenControls compact lockLandscape />
               <MusicToggleButton compact variant="light" />
               <button
@@ -2433,7 +2723,7 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
 
           {/* Mobile Compact Dropdown Drawer (keeps top screen clean) */}
           {mobileToolsOpen && (
-            <div className="lg:hidden absolute top-10 right-0 z-40 w-[238px] rounded-xl bg-white/98 border border-slate-300 p-2 shadow-xl flex flex-col gap-1.5 animate-modal-pop">
+            <div className="lg:hidden absolute top-10 right-0 z-40 w-[252px] rounded-xl bg-white/98 border border-slate-300 p-2.5 shadow-xl flex flex-col gap-2 animate-modal-pop">
               <div className="flex items-center justify-between gap-1.5">
                 <FullscreenControls compact lockLandscape />
                 <MusicToggleButton compact variant="light" />
@@ -2451,6 +2741,42 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
                   <span>{muted ? 'Unmute' : 'SFX'}</span>
                 </button>
               </div>
+              {onChangeQualityPreset && (
+                <div className="space-y-1 pt-1 border-t border-slate-200">
+                  <div className="text-[10px] font-display font-bold text-slate-600">
+                    Graphics Quality
+                  </div>
+                  <div
+                    role="group"
+                    aria-label="Graphics Quality"
+                    className="grid grid-cols-4 gap-1 p-0.5 rounded-lg bg-slate-100 border border-slate-200"
+                  >
+                    {(['auto', 'low', 'medium', 'high'] as const).map((preset) => {
+                      const active = qualityPreset === preset;
+                      const label = preset === 'medium' ? 'Med' : preset.charAt(0).toUpperCase() + preset.slice(1);
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          data-testid={`mobile-quality-preset-${preset}`}
+                          onClick={() => {
+                            soundEngine.unlock();
+                            soundEngine.play('uiSelect');
+                            onChangeQualityPreset(preset);
+                          }}
+                          className={`min-h-[34px] rounded-md text-[10px] font-display font-bold transition cursor-pointer whitespace-nowrap ${
+                            active
+                              ? 'bg-slate-900 text-amber-300 shadow-xs'
+                              : 'text-slate-700 hover:bg-white'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
               {room.isTrainingMode && room.trainingConfig && (
                 <>
                   <div className="grid grid-cols-2 gap-1.5">
@@ -2669,7 +2995,7 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
               </div>
             )}
 
-            {!room.isTrainingMode && orbCountdownSec !== null && (
+            {!room.isTrainingMode && !isGunHavoc && orbCountdownSec !== null && (
               <div
                 data-testid="orb-spawn-timer"
                 className="px-2.5 py-0.5 rounded-lg border bg-cyan-50 border-cyan-400 font-mono-num text-[10px] sm:text-xs font-bold text-cyan-900 shadow-sm whitespace-nowrap"
@@ -2681,7 +3007,7 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
                   : 'ORBS READY'}
               </div>
             )}
-            {!room.isTrainingMode && Number.isFinite(activeOrbsMinRemaining) && (
+            {!room.isTrainingMode && !isGunHavoc && Number.isFinite(activeOrbsMinRemaining) && (
               <div
                 data-testid="orb-active-lifespan"
                 className={`px-2.5 py-0.5 rounded-lg border font-mono-num text-[10px] sm:text-xs font-bold shadow-sm whitespace-nowrap ${
@@ -2691,6 +3017,25 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
                 }`}
               >
                 AWAKENING ORBS: {Math.max(0, activeOrbsMinRemaining).toFixed(1)}s
+              </div>
+            )}
+
+            {!room.isTrainingMode && isGunHavoc && (
+              <div
+                data-testid="gun-havoc-wave-bar"
+                className="px-2.5 py-0.5 rounded-lg bg-slate-950/92 border border-emerald-400 text-emerald-200 font-mono-num text-[10px] sm:text-xs font-bold shadow-sm flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Crosshair className="w-3.5 h-3.5 text-emerald-400" />
+                <span>WAVE {(snapshot?.supplyWave ?? 0) + 1}</span>
+                <span className="text-slate-400">·</span>
+                <span className="text-amber-300">
+                  DROP IN {Math.max(0, Math.ceil(snapshot?.nextSupplyDropIn ?? 30))}s
+                </span>
+                <span className="text-slate-400">·</span>
+                <span style={{ color: myGunSpec.color }}>
+                  {myGunSpec.shortLabel}
+                  {!myGunSpec.isMelee ? ` (${myActor?.gunAmmo ?? 0})` : ''}
+                </span>
               </div>
             )}
 
@@ -2765,40 +3110,35 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
             })()}
           </div>
 
-          {/* Casting Domain 3-Stage Banner (hidden during initial 1.65s cut-in strip so they never collide) */}
-          {castingDomain && castingDomain.elapsed >= 1.65 && (() => {
+          {/* Casting Domain 3-Stage Banner (shows immediately after 0.5s corner toast) */}
+          {castingDomain && castingDomain.elapsed >= 0.5 && (() => {
             const totalRem = Math.max(0, castingDomain.duration - castingDomain.elapsed);
             const phaseLabel =
               castingDomain.phase === 'escape_window'
-                ? 'ESCAPE WINDOW · DASH OUT!'
+                ? 'DASH OUT!'
                 : castingDomain.phase === 'sealed_cancelable'
-                ? 'BARRIER SEALED · HIT CASTER TO CANCEL!'
-                : 'DOMAIN BUILDING · CASTER LOCKED!';
-            const accentCss = DOMAIN_CONFIGS[castingDomain.fighterId]?.primaryCss ?? '#a855f7';
+                ? 'HIT CASTER!'
+                : 'BUILDING';
+            const accentCss = resolveSkinVfxPalette(castingDomain.fighterId, castingDomain.skinId).primaryCss;
             const isCasterMe = castingDomain.casterId === playerId;
             return (
               <div
                 data-testid="casting-domain-banner"
-                className="px-3 py-1 rounded-lg bg-slate-950/94 border-2 text-white shadow-sm flex items-center gap-2 flex-wrap justify-center"
+                className="px-2 py-0.5 sm:px-3 sm:py-1 rounded-lg bg-slate-950/94 border text-white shadow-sm flex items-center gap-1.5 sm:gap-2 flex-nowrap whitespace-nowrap max-w-[92vw]"
                 style={{ borderColor: accentCss }}
               >
-                <span className="font-manga text-xs tracking-wider text-amber-300">
-                  CASTING: {castingDomain.domainName.toUpperCase()}
+                <span className="font-manga text-[10px] sm:text-xs tracking-wider text-amber-300 truncate max-w-[140px] sm:max-w-none">
+                  {castingDomain.domainName.toUpperCase()}
                 </span>
-                <span className="px-1.5 py-0.2 rounded bg-slate-800 border border-white/25 font-display text-[9px] font-bold uppercase text-sky-200">
+                <span className="px-1.5 py-0.2 rounded bg-slate-800 border border-white/25 font-display text-[8px] sm:text-[9px] font-bold uppercase text-sky-200 shrink-0">
                   {phaseLabel}
                 </span>
-                {castingDomain.duration <= 3.0 && (
-                  <span className="px-1.5 py-0.2 rounded bg-amber-400 text-slate-950 font-mono-num text-[9px] font-black">
-                    2× FAST
-                  </span>
-                )}
                 {isCasterMe && castingDomain.phase === 'building' && (
-                  <span className="px-1.5 py-0.2 rounded bg-rose-600 text-white font-display text-[9px] font-bold">
+                  <span className="hidden sm:inline px-1.5 py-0.2 rounded bg-rose-600 text-white font-display text-[9px] font-bold">
                     IMMOBILE
                   </span>
                 )}
-                <span className="font-mono-num text-[10px] text-amber-300 font-bold">
+                <span className="font-mono-num text-[9px] sm:text-[10px] text-amber-300 font-bold shrink-0">
                   {totalRem.toFixed(1)}s
                 </span>
               </div>
@@ -2809,31 +3149,31 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
           {activeDomain && (
             <div
               data-testid="active-domain-banner"
-              className="px-3 py-0.5 rounded-lg bg-slate-950/92 border-2 text-white shadow-sm flex items-center gap-2 flex-wrap justify-center"
-              style={{ borderColor: DOMAIN_CONFIGS[activeDomain.fighterId]?.primaryCss ?? '#a855f7' }}
+              className="px-2 py-0.5 sm:px-3 rounded-lg bg-slate-950/92 border text-white shadow-sm flex items-center gap-1.5 sm:gap-2 flex-nowrap whitespace-nowrap max-w-[92vw]"
+              style={{ borderColor: resolveSkinVfxPalette(activeDomain.fighterId, activeDomain.skinId).primaryCss }}
             >
-              <span className="font-manga text-xs tracking-wider text-amber-300">
-                DOMAIN EXPANSION: {activeDomain.domainName.toUpperCase()}
+              <span className="font-manga text-[10px] sm:text-xs tracking-wider text-amber-300 truncate max-w-[165px] sm:max-w-none">
+                {activeDomain.domainName.toUpperCase()}
               </span>
-              <span className="font-mono-num text-[10px] text-sky-200 font-bold">
+              <span className="font-mono-num text-[9px] sm:text-[10px] text-sky-200 font-bold shrink-0">
                 {activeDomain.remaining.toFixed(1)}s
               </span>
               {activeDomain.fighterId === 'jm' &&
                 (activeDomain.ownerId === playerId || activeDomain.trappedIds?.includes(playerId)) && (
                   <span
                     data-testid="jm-overhead-badge"
-                    className="px-1.5 py-0.2 rounded bg-cyan-400 text-slate-950 font-display text-[9px] font-black uppercase"
+                    className="hidden sm:inline px-1.5 py-0.2 rounded bg-cyan-400 text-slate-950 font-display text-[9px] font-black uppercase"
                   >
                     OVERHEAD LASER WEB
                   </span>
                 )}
               {activeDomain.fighterId === 'prime' && (
-                <span className="px-1.5 py-0.2 rounded bg-rose-500 text-amber-200 font-display text-[9px] font-black uppercase">
+                <span className="hidden sm:inline px-1.5 py-0.2 rounded bg-rose-500 text-amber-200 font-display text-[9px] font-black uppercase">
                   METEOR FISTS · OVERDRIVE
                 </span>
               )}
               {activeDomain.fighterId === 'damen' && (
-                <span className="px-1.5 py-0.2 rounded bg-amber-400 text-slate-950 font-mono-num text-[9px] font-black">
+                <span className="px-1.5 py-0.2 rounded bg-amber-400 text-slate-950 font-mono-num text-[8px] sm:text-[9px] font-black shrink-0">
                   {activeDomain.jackpotActive
                     ? '★ JACKPOT!'
                     : `HITS ${Math.min(3, activeDomain.jackpotHits ?? 0)}/3`}
@@ -2841,6 +3181,47 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
               )}
             </div>
           )}
+
+          {/* ULTRA-SLIM TOP DOMAIN CLASH BAR (Tucked directly under Ring Timer; zero arena obstruction on phones) */}
+          {activeDomainClash && (() => {
+            const dc = activeDomainClash;
+            const p1Dmg = Math.round(dc.p1Damage ?? dc.p1Mashes ?? 0);
+            const p2Dmg = Math.round(dc.p2Damage ?? dc.p2Mashes ?? 0);
+            const p1SharePct = Math.max(8, Math.min(92, 50 - dc.balance * 42));
+            return (
+              <div
+                data-testid="domain-clash-overlay"
+                className="w-[248px] lg:w-[390px] max-w-[92vw] rounded-lg bg-slate-950/94 border border-purple-400 px-2 py-1 lg:px-3 lg:py-1.5 text-center text-white shadow-lg"
+              >
+                <div className="flex items-center justify-between gap-1.5 text-[9px] lg:text-[11px] font-display font-bold leading-none">
+                  <span className="text-sky-300 truncate max-w-[78px] lg:max-w-[130px] font-mono-num">
+                    {dc.p1Name} {p1Dmg}
+                  </span>
+                  <span className="font-mono-num text-amber-300 font-black shrink-0">
+                    CLASH · {dc.remaining.toFixed(1)}s
+                  </span>
+                  <span className="text-rose-300 truncate max-w-[78px] lg:max-w-[130px] text-right font-mono-num">
+                    {p2Dmg} {dc.p2Name}
+                  </span>
+                </div>
+                <div className="h-1.5 lg:h-2 w-full bg-slate-800 rounded-full overflow-hidden flex mt-1 border border-white/25">
+                  <div
+                    className="h-full bg-sky-400 transition-all duration-75"
+                    style={{ width: `${p1SharePct}%` }}
+                  />
+                  <div
+                    className="h-full bg-rose-500 transition-all duration-75"
+                    style={{ width: `${100 - p1SharePct}%` }}
+                  />
+                </div>
+                <div className="hidden lg:block text-[9px] font-display font-bold uppercase tracking-wider text-amber-200 mt-0.5">
+                  {domainClashInvolvesMe
+                    ? 'DEAL MOST DAMAGE · M1 / Q / F / G'
+                    : 'DOMAIN CLASH IN PROGRESS'}
+                </div>
+              </div>
+            );
+          })()}
 
           {outsideStorm && (
             <div className="px-3 py-0.5 rounded-lg bg-rose-600 border border-white text-[10px] sm:text-xs font-display font-bold uppercase tracking-wider text-white">
@@ -2946,45 +3327,7 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
           </div>
         )}
 
-      {/* DOMAIN CLASH DAMAGE-BASED SHOWDOWN OVERLAY */}
-      {room.phase === 'combat' && activeDomainClash && (() => {
-        const dc = activeDomainClash;
-        const p1Dmg = Math.round(dc.p1Damage ?? dc.p1Mashes ?? 0);
-        const p2Dmg = Math.round(dc.p2Damage ?? dc.p2Mashes ?? 0);
-        const p1SharePct = Math.max(8, Math.min(92, 50 - dc.balance * 42));
-        return (
-          <div
-            data-testid="domain-clash-overlay"
-            className="fixed inset-x-0 top-24 z-45 pointer-events-none flex justify-center px-3"
-          >
-            <div className="w-full max-w-md rounded-2xl bg-slate-950/95 border-2 border-purple-400 p-3 text-center text-white shadow-2xl">
-              <div className="font-manga text-lg tracking-widest text-amber-300">
-                DOMAIN CLASH! · DEAL MOST DAMAGE
-              </div>
-              <div className="flex items-center justify-between text-[11px] font-display font-bold mt-1">
-                <span className="text-sky-300 truncate">{dc.p1Name} ({p1Dmg} DMG)</span>
-                <span className="font-mono-num text-amber-300">{dc.remaining.toFixed(1)}s</span>
-                <span className="text-rose-300 truncate">{dc.p2Name} ({p2Dmg} DMG)</span>
-              </div>
-              <div className="h-3 w-full bg-slate-800 rounded-full overflow-hidden flex my-1.5 border border-white/40">
-                <div
-                  className="h-full bg-sky-400 transition-all duration-75"
-                  style={{ width: `${p1SharePct}%` }}
-                />
-                <div
-                  className="h-full bg-rose-500 transition-all duration-75"
-                  style={{ width: `${100 - p1SharePct}%` }}
-                />
-              </div>
-              <div className="text-[10px] font-display font-bold uppercase tracking-wider text-amber-200">
-                {domainClashInvolvesMe
-                  ? 'SKILLS 1–4 LOCKED · USE M1 / DASH (Q) / GUARD (F) / GRAB (G)'
-                  : 'CONTESTED CLASH ARENA IN PROGRESS'}
-              </div>
-            </div>
-          </div>
-        );
-      })()}
+
 
       {/* CENTER-SCREEN REACTION HEADLOCK STRUGGLE BUTTON (Easy Tap/Click Reaction Time) */}
       {room.phase === 'combat' && headlockInvolvesMe && activeHeadlock && (() => {
@@ -3218,46 +3561,75 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
         );
       })()}
 
-      {/* MULTIPLAYER ROUND END OVERLAY */}
+      {/* ROUND WIN BROADCAST BANNER + MINI LEADERBOARD (Leaves center 3D hero celebration clearly visible!) */}
       {room.phase === 'roundEnd' && (
-        <div className="fixed inset-0 z-40 pointer-events-none bg-slate-900/45 flex items-center justify-center p-3">
-          <div className="w-full max-w-md rounded-2xl bg-white border border-amber-400 p-4 sm:p-5 shadow-2xl text-center">
-            <div className="text-[11px] font-bold uppercase tracking-widest text-amber-700">
-              Round {Math.max(1, room.roundNumber - 1)} Complete
+        <div
+          data-testid="round-end-overlay"
+          className="fixed top-2 sm:top-4 left-1/2 -translate-x-1/2 z-40 pointer-events-none w-[94vw] max-w-md"
+        >
+          <div className="rounded-2xl bg-slate-950/90 backdrop-blur-md border-2 border-amber-400 px-3.5 py-2.5 sm:px-4 sm:py-3 text-white shadow-2xl animate-modal-pop text-center">
+            <div className="flex items-center justify-center gap-1.5 text-[10px] font-display font-bold uppercase tracking-widest text-amber-300">
+              <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+              <span>Round {Math.max(1, room.roundNumber - 1)} Winner</span>
             </div>
-            <h2 className="font-display text-2xl sm:text-3xl font-bold text-slate-950 mt-1">
-              {roundWinnerPlayer
+            <h2 className="font-display text-lg sm:text-2xl font-bold text-white mt-0.5 leading-tight truncate">
+              {roundWinnerActor
+                ? `${roundWinnerActor.name} (${FIGHTER_BY_ID[roundWinnerActor.fighterId].name}) Scores!`
+                : roundWinnerPlayer
                 ? `${roundWinnerPlayer.name} (${FIGHTER_BY_ID[roundWinnerPlayer.fighterId].name}) Scores!`
                 : 'Round Draw'}
             </h2>
-            <div className="mt-3 space-y-1.5 text-left">
-              {[...room.players]
-                .sort((a, b) => b.wins - a.wins)
-                .map((p) => {
-                  const sp = FIGHTER_BY_ID[p.fighterId];
-                  return (
-                    <div
-                      key={p.playerId}
-                      className="flex items-center justify-between rounded-xl bg-slate-50 border border-slate-200 px-3 py-1.5 text-xs"
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="font-bold text-slate-900 truncate">{p.name}</span>
-                        <span
-                          className="font-display font-bold"
-                          style={{ color: LIGHT_TEXT_BY_FIGHTER[p.fighterId] }}
-                        >
-                          {sp.name}
-                        </span>
-                      </div>
-                      <span className="font-mono-num font-bold text-amber-700 shrink-0">
-                        {p.wins} / {room.winsToWin} WINS
+
+            <div className="mt-2 space-y-1 text-left">
+              {roundStandings.slice(0, 4).map((entry, idx) => {
+                const sp = FIGHTER_BY_ID[entry.fighterId];
+                const isRoundWinner = entry.id === room.roundWinnerId;
+                return (
+                  <div
+                    key={entry.id}
+                    className={`flex items-center justify-between rounded-lg px-2.5 py-1 text-[11px] border ${
+                      isRoundWinner
+                        ? 'bg-amber-400/20 border-amber-400/80'
+                        : 'bg-white/10 border-white/15'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="font-mono-num font-black text-amber-300 w-4 shrink-0">
+                        #{idx + 1}
+                      </span>
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ backgroundColor: sp.color }}
+                      />
+                      <span className="font-bold text-white truncate">{entry.name}</span>
+                      <span className="text-[10px] text-slate-300 hidden xs:inline">
+                        ({sp.name})
                       </span>
                     </div>
-                  );
-                })}
+                    <div className="flex items-center gap-1.5 shrink-0 font-mono-num">
+                      <span className="flex items-center gap-0.5">
+                        {Array.from({ length: room.winsToWin }).map((_, pipIdx) => (
+                          <span
+                            key={pipIdx}
+                            className={`w-2 h-2 rounded-full border ${
+                              pipIdx < entry.wins
+                                ? 'bg-amber-400 border-amber-200'
+                                : 'bg-slate-800 border-slate-500'
+                            }`}
+                          />
+                        ))}
+                      </span>
+                      <span className="font-bold text-amber-300 text-[10px]">
+                        {entry.wins}/{room.winsToWin}W
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
-            <div className="mt-3 text-xs text-sky-700 font-semibold">
-              Next Arena: {nextMapSpec.name} · Fighters Locked · {Math.max(1, Math.ceil(room.countdown))}s
+
+            <div className="mt-2 text-[10px] sm:text-xs text-sky-300 font-semibold">
+              Pick Next Stage in {Math.max(1, Math.ceil(room.countdown))}s · Fighters Locked
             </div>
           </div>
         </div>
@@ -3270,145 +3642,319 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
         </div>
       )}
 
-      {/* VICTORY OVERLAY (Light Theme + Persistent Coins Earned Breakdown) */}
-      {room.phase === 'victory' && (
-        <div className="fixed inset-0 z-40 pointer-events-auto bg-slate-900/50 flex items-center justify-center p-3">
-          <div className="w-full max-w-lg rounded-2xl bg-white border border-slate-200 p-5 shadow-2xl text-center">
-            <div className="inline-flex items-center justify-center w-11 h-11 rounded-full bg-amber-100 text-amber-600 mb-2">
-              <Trophy className="w-5 h-5" />
-            </div>
-            <div className="text-[11px] font-bold uppercase tracking-widest text-amber-700">
-              {room.isTrainingMode
-                ? 'Training Complete'
-                : room.isSoloPractice
-                ? 'Match Complete'
-                : `Series Champion · First to ${room.winsToWin} Wins`}
-            </div>
-            <h2 className="font-display text-2xl sm:text-4xl font-bold text-slate-950 mt-1">
-              {winnerActor
-                ? `${winnerActor.name} (${FIGHTER_BY_ID[winnerActor.fighterId].name}) WINS!`
-                : 'DRAW'}
-            </h2>
-
-            {lastCoinReward && lastCoinReward.total > 0 && (
-              <div
-                data-testid="victory-coin-reward"
-                className="mt-3 rounded-xl bg-amber-50 border border-amber-300 px-3 py-2 flex items-center justify-between gap-2 text-xs"
-              >
-                <div className="flex items-center gap-2 font-display font-bold text-amber-900">
-                  <Coins className="w-4 h-4 text-amber-600 shrink-0" />
-                  <span>+{lastCoinReward.total} COINS EARNED</span>
-                </div>
-                <div className="font-mono-num text-[10px] text-amber-800 flex items-center gap-2 flex-wrap justify-end">
-                  <span>Match +{lastCoinReward.base}</span>
-                  {lastCoinReward.winBonus > 0 && <span>Win +{lastCoinReward.winBonus}</span>}
-                  {lastCoinReward.koBonus > 0 && <span>KO +{lastCoinReward.koBonus}</span>}
-                  {lastCoinReward.damageBonus > 0 && <span>DMG +{lastCoinReward.damageBonus}</span>}
-                  {account && (
-                    <span className="px-1.5 py-0.5 rounded bg-amber-200 font-bold text-amber-950">
-                      Total: {account.coins}
-                    </span>
-                  )}
-                </div>
-              </div>
-            )}
-
-            <div className="mt-3 space-y-1.5 text-left max-h-[38dvh] overflow-y-auto">
-              {[...actors]
-                .sort((a, b) => b.wins - a.wins || Number(a.isKO) - Number(b.isKO) || b.damageDealt - a.damageDealt)
-                .map((a) => {
-                  const sp = FIGHTER_BY_ID[a.fighterId];
-                  return (
-                    <div
-                      key={a.playerId}
-                      className="flex items-center justify-between rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="font-bold text-slate-900 truncate">{a.name}</span>
-                          <span
-                            className="font-display font-bold"
-                            style={{ color: LIGHT_TEXT_BY_FIGHTER[a.fighterId] }}
-                          >
-                            {sp.name}
-                          </span>
-                        </div>
-                        {a.isKO && a.koCause && (
-                          <div className="text-[10px] text-rose-600 font-medium mt-0.5">
-                            Defeated via {KO_CAUSE_LABELS[a.koCause]}
-                          </div>
-                        )}
-                      </div>
-                      <div className="font-mono-num text-slate-700 flex items-center gap-2.5 shrink-0">
-                        {!room.isSoloPractice && !room.isTrainingMode && (
-                          <span className="text-amber-700 font-bold">
-                            {a.wins}/{room.winsToWin}W
-                          </span>
-                        )}
-                        <span>{a.kills} KO</span>
-                        <span>{a.parryCount} PRY</span>
-                        <span>{a.damageDealt} DMG</span>
-                      </div>
-                    </div>
-                  );
-                })}
-            </div>
-
-            <div className="mt-4 flex items-center gap-2.5">
-              {isHost && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    soundEngine.unlock();
-                    soundEngine.play('transitionWhoosh');
-                    onRematch();
-                  }}
-                  className="flex-1 min-h-[44px] rounded-xl bg-amber-400 hover:bg-amber-300 border border-amber-500 text-slate-950 font-display font-bold text-sm sm:text-base flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <RotateCcw className="w-4 h-4" />
-                  <span>REMATCH</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  soundEngine.unlock();
-                  soundEngine.play('transitionWhoosh');
-                  onLeave();
-                }}
-                className="min-h-[44px] px-4 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-900 font-semibold text-xs sm:text-sm cursor-pointer"
-              >
-                Leave
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* MLBB-STYLE SEPARATED COMBAT CONTROLS: BOTTOM-LEFT JOYSTICK | BOTTOM-CENTER UTILITY ROW | BOTTOM-RIGHT CURVED ARC */}
-      {room.phase === 'combat' && myActor && !myActor.isKO && (() => {
-        const hasCustomHud = Boolean(hudLayout?.customized);
-        const getCustomStyle = (id: HudControlId, baseZ = 26): React.CSSProperties | undefined => {
-          if (!hasCustomHud) return undefined;
-          const t = resolveHudControlTransform(hudLayout, id);
-          return {
-            position: 'fixed',
-            left: `${t.xPct}%`,
-            top: `${t.yPct}%`,
-            right: 'auto',
-            bottom: 'auto',
-            transform: `translate(-50%, -50%) scale(${(t.scale * hudScale).toFixed(3)})`,
-            opacity: t.opacity,
-            zIndex: baseZ,
-          };
-        };
+      {/* VICTORY OVERLAY: Compact Top Banner + Bottom Dock so the 3D Arena Podium, Tie-Brawl & Food Pelting shine center-screen! */}
+      {room.phase === 'victory' && (() => {
+        const sortedPodiumActors = [...actors]
+          .filter((a) => !a.isDummy && !a.isNpcBoss)
+          .sort((a, b) => {
+            const slotA = podiumStandings.get(a.playerId);
+            const slotB = podiumStandings.get(b.playerId);
+            const rankA = slotA?.rank ?? 99;
+            const rankB = slotB?.rank ?? 99;
+            if (rankA !== rankB) return rankA - rankB;
+            return b.damageDealt - a.damageDealt;
+          });
 
         return (
+          <>
+            {/* Top Championship Header (Non-blocking) */}
+            <div
+              data-testid="victory-header-banner"
+              className="fixed top-2 sm:top-3 left-1/2 -translate-x-1/2 z-40 pointer-events-none w-[94vw] max-w-xl"
+            >
+              <div className="rounded-2xl bg-slate-950/88 backdrop-blur-md border-2 border-amber-400 px-3.5 py-2 sm:px-5 sm:py-2.5 text-center text-white shadow-2xl animate-modal-pop">
+                <div className="flex items-center justify-center gap-1.5 text-[10px] font-display font-bold uppercase tracking-widest text-amber-300">
+                  <Trophy className="w-3.5 h-3.5 text-amber-400" />
+                  <span>
+                    {room.isTrainingMode
+                      ? 'Training Complete'
+                      : room.isSoloPractice
+                      ? `Match Complete · FT${room.winsToWin}`
+                      : `Series Champion · First to ${room.winsToWin} Wins`}
+                  </span>
+                </div>
+                <h2 className="font-display text-lg sm:text-3xl font-bold text-white mt-0.5 leading-tight truncate">
+                  {winnerActor
+                    ? `${winnerActor.name} (${FIGHTER_BY_ID[winnerActor.fighterId].name}) WINS!`
+                    : 'SERIES DRAW!'}
+                </h2>
+                {lastCoinReward && lastCoinReward.total > 0 && (
+                  <div
+                    data-testid="victory-coin-reward"
+                    className="mt-1 inline-flex flex-wrap items-center justify-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-400/20 border border-amber-400/70 text-[10px] sm:text-xs font-mono-num font-bold text-amber-200"
+                  >
+                    <Coins className="w-3 h-3 text-amber-300" />
+                    <span>+{lastCoinReward.total} COINS</span>
+                    <span className="hidden sm:inline text-amber-100/80">
+                      (Base +{lastCoinReward.base}
+                      {lastCoinReward.winBonus > 0 ? ` · Win +${lastCoinReward.winBonus}` : ''}
+                      {lastCoinReward.koBonus > 0 ? ` · KO +${lastCoinReward.koBonus}` : ''})
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Bottom Non-Occluding Podium Summary Dock + Mode Switcher + Rematch */}
+            <div
+              data-testid="victory-podium-dock"
+              className="fixed bottom-1.5 sm:bottom-3 left-1/2 -translate-x-1/2 z-40 pointer-events-auto w-[96vw] max-w-2xl"
+            >
+              <div className="rounded-2xl bg-white/94 backdrop-blur-md border border-slate-300 p-2 sm:p-3 shadow-2xl space-y-2">
+                {/* Expandable Detailed Breakdown */}
+                {victoryDetailsOpen && (
+                  <div className="space-y-1 max-h-[26dvh] overflow-y-auto pr-0.5 border-b border-slate-200 pb-2">
+                    {sortedPodiumActors.map((a) => {
+                      const sp = FIGHTER_BY_ID[a.fighterId];
+                      const slot = podiumStandings.get(a.playerId);
+                      const tagLabel = slot?.isTieBrawl
+                        ? `TIE #${slot.rank}!`
+                        : slot?.isLastPlace
+                        ? 'LAST!'
+                        : `#${slot?.rank ?? 1}`;
+                      return (
+                        <div
+                          key={a.playerId}
+                          className="flex items-center justify-between rounded-xl bg-slate-50 border border-slate-200 px-2.5 py-1.5 text-[11px]"
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className={`px-1.5 py-0.5 rounded font-mono-num text-[9px] font-black shrink-0 ${
+                                slot?.rank === 1
+                                  ? 'bg-amber-400 text-slate-950'
+                                  : slot?.isLastPlace
+                                  ? 'bg-rose-600 text-white'
+                                  : 'bg-slate-200 text-slate-800'
+                              }`}
+                            >
+                              {tagLabel}
+                            </span>
+                            <span className="font-bold text-slate-900 truncate">{a.name}</span>
+                            <span
+                              className="font-display font-bold shrink-0"
+                              style={{ color: LIGHT_TEXT_BY_FIGHTER[a.fighterId] }}
+                            >
+                              {sp.name}
+                            </span>
+                            {a.isKO && a.koCause && (
+                              <span className="hidden sm:inline text-[10px] text-rose-600 font-medium truncate">
+                                · {KO_CAUSE_LABELS[a.koCause]}
+                              </span>
+                            )}
+                          </div>
+                          <div className="font-mono-num text-slate-700 flex items-center gap-2 shrink-0 font-bold">
+                            {!room.isTrainingMode && (
+                              <span className="text-amber-700">
+                                {a.wins}/{room.winsToWin}W
+                              </span>
+                            )}
+                            <span>{a.kills}KO</span>
+                            <span>{a.parryCount}PRY</span>
+                            <span>{a.damageDealt}DMG</span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Compact 1-Row Podium Standings Strip */}
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                  {sortedPodiumActors.map((a) => {
+                    const sp = FIGHTER_BY_ID[a.fighterId];
+                    const slot = podiumStandings.get(a.playerId);
+                    const badgeText = slot?.isTieBrawl
+                      ? 'TIE!'
+                      : slot?.isLastPlace
+                      ? 'LAST'
+                      : slot?.rank === 1
+                      ? '1ST'
+                      : slot?.rank === 2
+                      ? '2ND'
+                      : slot?.rank === 3
+                      ? '3RD'
+                      : `#${slot?.rank ?? '-'}`;
+                    return (
+                      <div
+                        key={a.playerId}
+                        className={`shrink-0 rounded-xl border px-2 py-1 flex items-center gap-1.5 text-[10px] sm:text-xs ${
+                          slot?.rank === 1
+                            ? 'bg-amber-50 border-amber-400'
+                            : slot?.isLastPlace
+                            ? 'bg-rose-50 border-rose-300'
+                            : 'bg-slate-50 border-slate-200'
+                        }`}
+                      >
+                        <span
+                          className={`px-1 py-0.2 rounded font-mono-num text-[9px] font-black ${
+                            slot?.rank === 1
+                              ? 'bg-amber-400 text-slate-950'
+                              : slot?.isLastPlace
+                              ? 'bg-rose-600 text-white'
+                              : slot?.isTieBrawl
+                              ? 'bg-purple-600 text-white'
+                              : 'bg-slate-800 text-white'
+                          }`}
+                        >
+                          {badgeText}
+                        </span>
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: sp.color }}
+                        />
+                        <span className="font-bold text-slate-900 truncate max-w-[76px] sm:max-w-[110px]">
+                          {a.name}
+                        </span>
+                        <span className="font-mono-num text-slate-600 font-bold">
+                          {a.wins}W · {a.kills}KO
+                        </span>
+                      </div>
+                    );
+                  })}
+
+                  <button
+                    type="button"
+                    onClick={() => setVictoryDetailsOpen((v) => !v)}
+                    className="ml-auto shrink-0 min-h-[28px] px-2 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-300 text-[10px] font-display font-bold text-slate-700 cursor-pointer"
+                  >
+                    {victoryDetailsOpen ? 'Hide Stats' : 'Stats'}
+                  </button>
+                </div>
+
+                {/* Host Mode/Rounds Controls + Rematch & Leave */}
+                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                  {isHost && !room.isTrainingMode && onSelectMode && (
+                    <div className="min-h-[38px] px-2 rounded-xl bg-slate-100 border border-slate-300 flex items-center gap-1 text-[10px] sm:text-xs font-display font-bold text-slate-800 shrink-0">
+                      <Swords className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      <select
+                        aria-label="Next Match Mode"
+                        data-testid="victory-mode-select"
+                        value={room.gameMode}
+                        onChange={(e) => {
+                          soundEngine.unlock();
+                          soundEngine.play('uiSelect');
+                          onSelectMode(e.target.value as GameModeId);
+                        }}
+                        className="bg-transparent font-display font-bold uppercase text-slate-900 focus:outline-none cursor-pointer"
+                      >
+                        {GAME_MODES.map((gm) => (
+                          <option key={gm.id} value={gm.id}>
+                            {gm.shortLabel}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {isHost && room.gameMode === 'classic' && !room.isTrainingMode && onSetRounds && (
+                    <div
+                      data-testid="victory-rounds-selector"
+                      className="flex items-center gap-0.5 p-0.5 rounded-xl bg-slate-100 border border-slate-300 min-h-[38px] shrink-0"
+                    >
+                      {([1, 2, 3] as const).map((rCount) => {
+                        const active = room.winsToWin === rCount;
+                        return (
+                          <button
+                            key={rCount}
+                            type="button"
+                            onClick={() => {
+                              soundEngine.unlock();
+                              soundEngine.play('uiSelect');
+                              onSetRounds(rCount);
+                            }}
+                            className={`min-h-[30px] px-2 rounded-lg text-[10px] font-mono-num font-bold cursor-pointer ${
+                              active
+                                ? 'bg-slate-900 text-amber-300'
+                                : 'text-slate-600 hover:text-slate-950'
+                            }`}
+                          >
+                            FT{rCount}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {isHost && (
+                    <button
+                      type="button"
+                      data-testid="rematch-btn"
+                      onClick={() => {
+                        soundEngine.unlock();
+                        soundEngine.play('transitionWhoosh');
+                        onRematch();
+                      }}
+                      className="flex-1 min-w-[110px] min-h-[40px] rounded-xl bg-amber-400 hover:bg-amber-300 border border-amber-500 text-slate-950 font-display font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                      <span>REMATCH</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    data-testid="victory-leave-btn"
+                    onClick={() => {
+                      soundEngine.unlock();
+                      soundEngine.play('transitionWhoosh');
+                      onLeave();
+                    }}
+                    className="min-h-[40px] px-3.5 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-900 font-semibold text-xs sm:text-sm cursor-pointer shrink-0"
+                  >
+                    Leave
+                  </button>
+                </div>
+              </div>
+            </div>
+          </>
+        );
+      })()}
+
+      {/* MLBB-STYLE SEPARATED COMBAT CONTROLS: BOTTOM-LEFT JOYSTICK | BOTTOM-CENTER UTILITY ROW | BOTTOM-RIGHT CURVED ARC */}
+      {room.phase === 'combat' && myActor && !myActor.isKO && (
         <div
           className={`w-full relative flex items-end justify-between pointer-events-none ${
             isNarrowPortrait || isCompactScreen ? 'pb-0.5' : 'pb-1 sm:pb-2'
           }`}
         >
+          {/* Compact Emote Trigger Button (T / Tap) */}
+          <button
+            type="button"
+            data-testid="emote-btn"
+            onPointerDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              soundEngine.unlock();
+              soundEngine.play('uiClick');
+              setEmoteWheelMode('tap');
+              setHoveredEmoteSlice(null);
+              setEmoteWheelOpen((prev) => !prev);
+            }}
+            onContextMenu={(e) => e.preventDefault()}
+            title="Quick Emote Wheel [T]"
+            style={
+              getCustomStyle('emote', 26) ?? {
+                position: 'fixed',
+                right: isNarrowPortrait ? 8 : 12,
+                top: isNarrowPortrait ? 54 : 60,
+                zIndex: 26,
+              }
+            }
+            className={`ui-interactive pointer-events-auto touch-none-select relative rounded-full border-2 border-pink-400 bg-slate-900/90 hover:bg-slate-800 text-pink-300 flex flex-col items-center justify-center shadow-md cursor-pointer ${
+              isNarrowPortrait
+                ? 'w-[36px] h-[36px]'
+                : isCompactScreen
+                ? 'w-[44px] h-[44px]'
+                : 'w-[48px] h-[48px]'
+            }`}
+          >
+            <span className="hidden lg:inline-block absolute -top-1 -left-1 px-1 py-0.2 rounded-md bg-slate-950 text-pink-200 border border-pink-300 font-mono-num text-[7px] font-bold leading-tight shadow-xs">
+              T
+            </span>
+            <Smile className={isNarrowPortrait ? 'w-3.5 h-3.5' : 'w-4 h-4'} />
+            <span className="text-[7px] font-display font-bold leading-none mt-0.5">EMT</span>
+          </button>
+
           {/* BOTTOM-LEFT: Virtual Movement Joystick (Larger, easier thumb grip on mobile) */}
           <div
             className="pointer-events-auto pl-1 sm:pl-3 origin-bottom-left"
@@ -3444,11 +3990,11 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
             </div>
           </div>
 
-          {/* MOBILE CONTEXTUAL DOMAIN EXPANSION POP BUTTON (Only pops cleanly when 100% READY or during Domain Clash!) */}
-          {onDomainActivate && (() => {
+          {/* MOBILE CONTEXTUAL DOMAIN EXPANSION POP BUTTON (Only pops cleanly when 100% READY) */}
+          {!isGunHavoc && onDomainActivate && (() => {
             const domPct = Math.round(myActor.domainGauge ?? 0);
             const domReady = domPct >= 100 && (!activeDomain || activeDomain.ownerId !== playerId);
-            if (!domReady && !domainClashInvolvesMe) return null;
+            if (!domReady) return null;
             return (
               <div
                 className={
@@ -3468,18 +4014,13 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
                   onPointerDown={(e) => {
                     e.preventDefault();
                     soundEngine.unlock();
-                    if (domainClashInvolvesMe) {
-                      soundEngine.play('mashTick');
-                      onDomainClashMashRef.current?.();
-                    } else {
-                      onDomainActivate();
-                    }
+                    onDomainActivate();
                   }}
                   onContextMenu={(e) => e.preventDefault()}
-                  className="ui-interactive touch-none-select px-3.5 py-1.5 rounded-full bg-gradient-to-r from-purple-600 via-fuchsia-500 to-amber-400 border-2 border-white text-white font-display font-bold text-[11px] tracking-wider uppercase flex items-center gap-1.5 shadow-[0_0_20px_rgba(168,85,247,0.85)] animate-ready-glow cursor-pointer"
+                  className="ui-interactive touch-none-select w-[126px] h-[32px] justify-center rounded-full bg-gradient-to-r from-purple-600 via-fuchsia-500 to-amber-400 border-2 border-white text-white font-display font-bold text-[10px] tracking-wider uppercase flex items-center gap-1 shadow-[0_0_20px_rgba(168,85,247,0.85)] animate-ready-glow cursor-pointer whitespace-nowrap"
                 >
                   <Crown className="w-3.5 h-3.5 shrink-0" />
-                  <span>{domainClashInvolvesMe ? 'CLASH MASH!' : 'DOMAIN READY'}</span>
+                  <span>DOMAIN READY</span>
                 </button>
               </div>
             );
@@ -3672,7 +4213,7 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
               const itemCd = Math.max(0, myActor.itemCooldown ?? 0);
               const itemOnCd = itemCd > 0.05;
               const ItemIcon =
-                held === 'shock_grenade'
+                held === 'shock_grenade' || held === 'frag_bomb'
                   ? Bomb
                   : held === 'cryo_capsule'
                   ? Snowflake
@@ -3680,12 +4221,14 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
                   ? Orbit
                   : held === 'crimson_elixir'
                   ? Flame
-                  : held === 'gale_boots'
+                  : held === 'gale_boots' || held === 'smoke_bomb'
                   ? Wind
                   : held === 'aegis_shard'
                   ? ShieldCheck
                   : held === 'zombie_summoner'
                   ? Skull
+                  : held === 'flashbang'
+                  ? Zap
                   : Package;
               return (
                 <button
@@ -3739,8 +4282,8 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
               );
             })()}
 
-            {/* Dedicated JM Sky Flight Toggle [R] — Desktop keeps in utility bar, Mobile docks above Skill Arc */}
-            {myActor.fighterId === 'jm' && (
+            {/* Dedicated JM Sky Flight Toggle [R] — Disabled in Gun Supply Havoc */}
+            {!isGunHavoc && myActor.fighterId === 'jm' && (
               <button
                 type="button"
                 data-testid="fly-btn"
@@ -3778,10 +4321,24 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
             )}
 
             {/* Desktop Domain Expansion Button [V] */}
-            {onDomainActivate && (() => {
+            {!isGunHavoc && onDomainActivate && (() => {
               const domPct = Math.round(myActor.domainGauge ?? 0);
               const domReady = domPct >= 100 && (!activeDomain || activeDomain.ownerId !== playerId);
               const domSpec = DOMAIN_CONFIGS[myActor.fighterId];
+              const domPal = resolveSkinVfxPalette(myActor.fighterId, myActor.skinId);
+              const domCustomStyle = getCustomStyle('domain', 28);
+              const domStyle: React.CSSProperties = {
+                ...domCustomStyle,
+                ...(domReady
+                  ? {
+                      backgroundImage: `linear-gradient(135deg, ${domPal.primaryCss}, ${domPal.secondaryCss})`,
+                      borderColor: '#ffffff',
+                      boxShadow: `0 0 18px ${domPal.primaryCss}88`,
+                    }
+                  : {
+                      borderColor: `${domPal.primaryCss}99`,
+                    }),
+              };
               return (
                 <button
                   type="button"
@@ -3798,16 +4355,17 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
                   }}
                   onContextMenu={(e) => e.preventDefault()}
                   title={`Domain Expansion: ${domSpec.domainName} (${domPct}%)`}
-                  style={getCustomStyle('domain', 28)}
+                  style={domStyle}
                   className={`hidden lg:flex ui-interactive touch-none-select relative rounded-full border-2 flex-col items-center justify-center shadow-xs cursor-pointer w-14 h-14 ${
                     domReady
-                      ? 'bg-gradient-to-br from-purple-600 via-fuchsia-500 to-amber-400 border-white text-white animate-ready-glow'
-                      : 'bg-slate-900/90 border-purple-500/60 text-purple-200'
+                      ? 'text-white animate-ready-glow'
+                      : 'bg-slate-900/90 text-white/90'
                   }`}
                 >
                   <span
                     data-testid="keybind-V"
-                    className="absolute -top-1 -left-1 px-1 py-0.2 rounded-md bg-slate-950 text-purple-200 border border-purple-300 font-mono-num text-[8px] font-bold leading-tight shadow-xs"
+                    className="absolute -top-1 -left-1 px-1 py-0.2 rounded-md bg-slate-950 text-white border font-mono-num text-[8px] font-bold leading-tight shadow-xs"
+                    style={{ borderColor: domPal.primaryCss }}
                   >
                     V
                   </span>
@@ -3839,7 +4397,7 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
             style={hasCustomHud ? undefined : { transform: `scale(${hudScale})` }}
           >
             {/* Mobile JM Sky Flight Docked Cleanly Above Ult Skill */}
-            {myActor.fighterId === 'jm' && (
+            {!isGunHavoc && myActor.fighterId === 'jm' && (
               <button
                 type="button"
                 data-testid="fly-btn-mobile"
@@ -3952,8 +4510,8 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
               );
             })()}
 
-            {/* Curved Arc Skills: Slot 2 (Key 1), Slot 3 (Key 2), Slot 4 Ultimate (Key 3), + Awakened Skill 4 (Slot 6, Key R/4) */}
-            {([2, 3, 4] as const).map((slot) => {
+            {/* Curved Arc Skills: Hidden completely in Gun Supply Havoc */}
+            {!isGunHavoc && ([2, 3, 4] as const).map((slot) => {
               const ab = getAbilitySpec(myActor.fighterId, slot, myActor.awakened);
               const keyBadge = slot === 2 ? '1' : slot === 3 ? '2' : '3';
               const cd = myActor.cooldowns[slot] ?? 0;
@@ -4082,7 +4640,7 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
             })}
 
             {/* Awakened Skill 4 (Slot 6, Key 4 for JM / R for others) */}
-            {myActor.awakened && (() => {
+            {!isGunHavoc && myActor.awakened && (() => {
               const ab4 = getAbilitySpec(myActor.fighterId, 6, true);
               const isJmAirBarrage = myActor.fighterId === 'jm' && myActor.isFlying;
               const cd = myActor.cooldowns[6] ?? 0;
@@ -4259,10 +4817,11 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
                 e.preventDefault();
                 soundEngine.unlock();
                 attackPointerId.current = e.pointerId;
-                const isRangedM1 =
-                  myActor.fighterId === 'damen' ||
-                  myActor.fighterId === 'marjohn' ||
-                  (myActor.fighterId === 'jm' && myActor.isFlying);
+                const isRangedM1 = isGunHavoc
+                  ? !myGunSpec.isMelee
+                  : myActor.fighterId === 'damen' ||
+                    myActor.fighterId === 'marjohn' ||
+                    (myActor.fighterId === 'jm' && myActor.isFlying);
                 if (!isRangedM1) {
                   triggerM1(e.shiftKey);
                   return;
@@ -4275,8 +4834,13 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
                 const rect = e.currentTarget.getBoundingClientRect();
                 const cx = rect.left + rect.width / 2;
                 const cy = rect.top + rect.height / 2;
-                const maxRange =
-                  myActor.fighterId === 'jm' ? 16.0 : myActor.fighterId === 'damen' ? 10.2 : 8.5;
+                const maxRange = isGunHavoc
+                  ? myGunSpec.range
+                  : myActor.fighterId === 'jm'
+                  ? 16.0
+                  : myActor.fighterId === 'damen'
+                  ? 10.2
+                  : 8.5;
                 m1SwipeRef.current = {
                   pointerId: e.pointerId,
                   cx,
@@ -4321,8 +4885,13 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
                   g.cancelled = nowCancelled;
                   setAimOverlay((prev) => (prev ? { ...prev, cancelled: nowCancelled } : prev));
                 }
-                const maxRange =
-                  myActor.fighterId === 'jm' ? 16.0 : myActor.fighterId === 'damen' ? 10.2 : 8.5;
+                const maxRange = isGunHavoc
+                  ? myGunSpec.range
+                  : myActor.fighterId === 'jm'
+                  ? 16.0
+                  : myActor.fighterId === 'damen'
+                  ? 10.2
+                  : 8.5;
                 const aimPt = computeSwipeAimPoint(myActor.x, myActor.z, dx / maxR, dy / maxR, maxRange);
                 g.aimX = aimPt.x;
                 g.aimZ = aimPt.z;
@@ -4338,7 +4907,9 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
                     aimZ: g.aimZ,
                     radius: 1.2,
                     range: maxRange,
-                    colorHex: mySpec.hex,
+                    colorHex: isGunHavoc
+                      ? myGunSpec.colorHex
+                      : resolveSkinVfxPalette(myActor.fighterId, myActor.skinId).additiveHex,
                   };
                 }
               }}
@@ -4370,7 +4941,7 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
                 isNarrowPortrait ? 'w-[64px] h-[64px]' : isCompactScreen ? 'w-[80px] h-[80px]' : 'w-[92px] h-[92px]'
               }`}
               style={{
-                backgroundColor: mySpec.color,
+                backgroundColor: isGunHavoc ? myGunSpec.color : mySpec.color,
                 color: '#090d16',
                 ...(getCustomStyle('m1', 28) ?? {}),
               }}
@@ -4381,15 +4952,19 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
               >
                 M1
               </span>
-              <Swords className={isNarrowPortrait ? 'w-5 h-5' : isCompactScreen ? 'w-6 h-6' : 'w-7 h-7'} />
+              {isGunHavoc && !myGunSpec.isMelee ? (
+                <Crosshair className={isNarrowPortrait ? 'w-5 h-5' : isCompactScreen ? 'w-6 h-6' : 'w-7 h-7'} />
+              ) : (
+                <Swords className={isNarrowPortrait ? 'w-5 h-5' : isCompactScreen ? 'w-6 h-6' : 'w-7 h-7'} />
+              )}
               <span className="font-display font-bold text-[10px] sm:text-[11px] uppercase mt-0.5 leading-none max-w-[60px] sm:max-w-none truncate">
                 {m1ActiveName}
               </span>
-              {!isNarrowPortrait && !isCompactScreen && (
+              {(isGunHavoc && !myGunSpec.isMelee) || (!isNarrowPortrait && !isCompactScreen) ? (
                 <span className="font-mono-num text-[8px] font-bold mt-0.5 opacity-90 max-w-[78px] truncate">
                   {m1SubLabel}
                 </span>
-              )}
+              ) : null}
               {myActor.cooldowns[0] > 0.05 && (
                 <span className="absolute inset-0 rounded-full bg-white/80 flex items-center justify-center font-mono-num text-xs sm:text-sm font-bold text-slate-950">
                   {myActor.cooldowns[0].toFixed(1)}
@@ -4398,8 +4973,33 @@ export const MobileCombatHUD: React.FC<MobileCombatHUDProps> = React.memo(({
             </button>
           </div>
         </div>
-        );
-      })()}
+      )}
+
+      {/* Radial Quick Emote Wheel (Key T Hold / Mobile Tap) */}
+      <EmoteWheelOverlay
+        open={Boolean(room.phase === 'combat' && myActor && !myActor.isKO && emoteWheelOpen)}
+        equippedEmotes={normalizedEquippedEmotes}
+        hoveredSlice={hoveredEmoteSlice}
+        onHoverSlice={(idx) => {
+          hoveredEmoteSliceRef.current = idx;
+          setHoveredEmoteSlice(idx);
+        }}
+        onSelectSlice={(idx) => {
+          const chosen = normalizedEquippedEmotes[idx];
+          emoteWheelOpenRef.current = false;
+          setEmoteWheelOpen(false);
+          setHoveredEmoteSlice(null);
+          if (chosen) {
+            soundEngine.unlock();
+            onEmote?.(chosen);
+          }
+        }}
+        onCancel={() => {
+          emoteWheelOpenRef.current = false;
+          setEmoteWheelOpen(false);
+          setHoveredEmoteSlice(null);
+        }}
+      />
     </div>
   );
 });

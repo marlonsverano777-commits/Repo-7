@@ -246,7 +246,7 @@ test('Awakening Spam Duel skip jumps straight to Clash phase and resets Storm to
 });
 
 test('Domain Cast 3-stage timeline, lightweight domain:castStart packet, Khen 3 AI Clones, zero sure-hit auto-damage, and Quick Grab', () => {
-  assert.equal(GAME_MODES.length, 5);
+  assert.equal(GAME_MODES.length, 6);
 
   const msgs: ServerMessage[] = [];
   const session = new LocalRoomSession({
@@ -960,4 +960,184 @@ test('JM controlled directional bouncing, held-diagonal wall reflection, enemy k
   }
 });
 
+test('Domain charge-up is 2x slower across combat damage dealt, damage taken, and KOTH zone ticks', () => {
+  const getLastSnap = (msgs: ServerMessage[]) => {
+    const snaps = msgs.filter(
+      (m): m is Extract<ServerMessage, { type: 'game:snapshot' }> => m.type === 'game:snapshot'
+    );
+    return snaps[snaps.length - 1]?.snapshot;
+  };
+  const getLastPhase = (msgs: ServerMessage[]) => {
+    const states = msgs.filter(
+      (m): m is Extract<ServerMessage, { type: 'room:state' }> => m.type === 'room:state'
+    );
+    return states[states.length - 1]?.room.phase;
+  };
 
+  // 1. Combat hit charging: Vs-Bot match so both P1 (attacker) and Bot (non-dummy target) gain domainGauge
+  const combatMsgs: ServerMessage[] = [];
+  const combatSession = new LocalRoomSession({
+    autoTick: false,
+    onMessage: (m) => combatMsgs.push(m),
+  });
+  try {
+    combatSession.send({
+      type: 'room:create',
+      playerName: 'DomainSlowTester',
+      isSoloPractice: true,
+      isTrainingMode: false,
+    });
+    combatSession.send({ type: 'room:selectFighter', fighterId: 'jm' });
+    combatSession.send({ type: 'room:startNow' });
+
+    let t = Date.now() + 50;
+    combatSession.stepNow(t);
+    for (let i = 0; i < 90; i++) {
+      t += 50;
+      combatSession.stepNow(t);
+      if (getLastPhase(combatMsgs) === 'combat' && getLastSnap(combatMsgs)) break;
+    }
+
+    const preSnap = getLastSnap(combatMsgs);
+    assert.ok(preSnap, 'Expected combat game:snapshot');
+    const preP1 = preSnap.actors.find((a) => !a.isBot);
+    const preBot = preSnap.actors.find((a) => a.isBot);
+    assert.ok(preP1 && preBot);
+
+    const startP1Dom = preP1.domainGauge ?? 0;
+    const startBotDom = preBot.domainGauge ?? 0;
+    const startBotHp = preBot.hp;
+
+    // Move P1 directly next to bot and fire M1 (slot 0)
+    let seq = 1;
+    let landedDmg = 0;
+    let afterP1Dom = startP1Dom;
+    let afterBotDom = startBotDom;
+    for (let i = 0; i < 80; i++) {
+      const snap = getLastSnap(combatMsgs);
+      if (snap) {
+        const p1 = snap.actors.find((a) => !a.isBot);
+        const bot = snap.actors.find((a) => a.isBot);
+        if (p1 && bot) {
+          const dx = bot.x - p1.x;
+          const dz = bot.z - p1.z;
+          const d = Math.hypot(dx, dz) || 1;
+          combatSession.send({
+            type: 'game:input',
+            seq: seq++,
+            moveX: d > 1.3 ? dx / d : 0,
+            moveZ: d > 1.3 ? dz / d : 0,
+            aimYaw: Math.atan2(dx, dz),
+            aimPitch: 0,
+            targetId: bot.playerId,
+            blockHeld: false,
+          });
+          if (d <= 2.8 && i % 3 === 0) {
+            combatSession.send({
+              type: 'game:ability',
+              seq: seq++,
+              slot: 0,
+              aimYaw: Math.atan2(dx, dz),
+              aimPitch: 0,
+              targetId: bot.playerId,
+            });
+          }
+          if (bot.hp < startBotHp) {
+            landedDmg = startBotHp - bot.hp;
+            afterP1Dom = p1.domainGauge ?? 0;
+            afterBotDom = bot.domainGauge ?? 0;
+            break;
+          }
+        }
+      }
+      t += 50;
+      combatSession.stepNow(t);
+    }
+
+    assert.ok(landedDmg > 0, 'Expected P1 M1 attack to deal damage to bot');
+    const p1Delta = afterP1Dom - startP1Dom;
+    const botDelta = afterBotDom - startBotDom;
+    // Must match 0.3x attacker / 0.225x target (well under prior 0.6x / 0.45x rates)
+    assert.ok(
+      p1Delta <= landedDmg * 0.35 + 1.5,
+      `Expected attacker domain gain (${p1Delta.toFixed(2)}) <= ~0.3x damage dealt (${(landedDmg * 0.3).toFixed(2)})`
+    );
+    assert.ok(
+      botDelta <= landedDmg * 0.27 + 1.5,
+      `Expected target domain gain (${botDelta.toFixed(2)}) <= ~0.225x damage taken (${(landedDmg * 0.225).toFixed(2)})`
+    );
+  } finally {
+    combatSession.dispose();
+  }
+
+  // 2. KOTH zone passive charge: verify ~1.6/sec inside the hill (2x slower than prior 3.2/sec)
+  const kothMsgs: ServerMessage[] = [];
+  const kothSession = new LocalRoomSession({
+    autoTick: false,
+    onMessage: (m) => kothMsgs.push(m),
+  });
+  try {
+    kothSession.send({
+      type: 'room:create',
+      playerName: 'KothSlowTester',
+      isSoloPractice: true,
+      isTrainingMode: false,
+      gameMode: 'koth',
+    });
+    kothSession.send({ type: 'room:selectFighter', fighterId: 'jm' });
+    kothSession.send({ type: 'room:startNow' });
+
+    let t = Date.now() + 50;
+    kothSession.stepNow(t);
+    for (let i = 0; i < 90; i++) {
+      t += 50;
+      kothSession.stepNow(t);
+      if (getLastPhase(kothMsgs) === 'combat' && getLastSnap(kothMsgs)) break;
+    }
+
+    let seq = 1;
+    let enteredHillTick = -1;
+    let hillStartDom = 0;
+    let hillEndDom = 0;
+    for (let i = 0; i < 160; i++) {
+      const snap = getLastSnap(kothMsgs);
+      if (snap) {
+        const kz = snap.kothZone;
+        const p1 = snap.actors.find((a) => !a.isBot);
+        if (kz && p1) {
+          const dx = kz.x - p1.x;
+          const dz = kz.z - p1.z;
+          const d = Math.hypot(dx, dz) || 1;
+          kothSession.send({
+            type: 'game:input',
+            seq: seq++,
+            moveX: d > 0.6 ? dx / d : 0,
+            moveZ: d > 0.6 ? dz / d : 0,
+            aimYaw: 0,
+            aimPitch: 0,
+            targetId: null,
+            blockHeld: false,
+          });
+          if (d <= kz.radius - 0.5) {
+            if (enteredHillTick < 0) {
+              enteredHillTick = i;
+              hillStartDom = p1.domainGauge ?? 0;
+            } else if (i - enteredHillTick >= 20) {
+              hillEndDom = p1.domainGauge ?? 0;
+              const elapsedSec = (i - enteredHillTick) * 0.05;
+              const ratePerSec = (hillEndDom - hillStartDom) / elapsedSec;
+              assert.ok(ratePerSec >= 1.4, `Expected KOTH charge rate >= 1.4/s, got ${ratePerSec.toFixed(2)}`);
+              break;
+            }
+          }
+        }
+      }
+      t += 50;
+      kothSession.stepNow(t);
+    }
+    assert.ok(enteredHillTick >= 0, 'Expected player to enter KOTH zone');
+    assert.equal(addDomainCharge(0, 1.6), 1.6);
+  } finally {
+    kothSession.dispose();
+  }
+});

@@ -5,9 +5,12 @@ import {
   ADMIN_EMAILS,
   GOOGLE_BONUS_COINS,
   GUEST_STARTING_COINS,
+  MAX_PERMANENT_NAME_LENGTH,
   canEnterArena,
   isAdminEmail,
   shouldGrantGoogleBonus,
+  toUsernameLookupKey,
+  validatePermanentName,
 } from './userLogic.ts';
 import {
   calculateMatchCoinReward,
@@ -113,3 +116,44 @@ test('GuestSession starts with 0 Coins in localStorage, earns match rewards, and
   assert.equal(okBuy.guest.coins, reward.total - 50);
   assert.deepEqual(okBuy.guest.unlockedSkins, ['khen:crimson']);
 });
+
+test('Permanent name validation enforces 20-char cap, valid chars, lookup keys, and mandatory nameLocked gate', () => {
+  assert.equal(MAX_PERMANENT_NAME_LENGTH, 20);
+
+  assert.equal(validatePermanentName('').valid, false);
+  assert.equal(validatePermanentName('A').valid, false);
+  assert.equal(validatePermanentName('123456789012345678901').valid, false);
+  assert.equal(validatePermanentName('Bad@Name!').valid, false);
+  assert.equal(validatePermanentName('___').valid, false);
+
+  const okExact20 = validatePermanentName('Shadow  Blade 123456');
+  assert.equal(okExact20.valid, true);
+  assert.equal(okExact20.cleaned, 'Shadow Blade 123456');
+  assert.equal(okExact20.cleaned.length <= 20, true);
+  assert.equal(okExact20.usernameKey, 'shadow_blade_123456');
+  assert.equal(toUsernameLookupKey('  SHADOW blade 123456 '), 'shadow_blade_123456');
+
+  // Existing or new Google accounts without nameLocked must be blocked until they lock a permanent name
+  const unlockedGate = canEnterArena({
+    isPlaceholderConfig: false,
+    hasCloudUser: true,
+    nameLocked: false,
+    hasLocalAccount: false,
+    isGuest: false,
+    isBanned: false,
+    connectionStatus: 'connected',
+  });
+  assert.equal(unlockedGate.allowed, false);
+
+  const lockedGate = canEnterArena({
+    isPlaceholderConfig: false,
+    hasCloudUser: true,
+    nameLocked: true,
+    hasLocalAccount: false,
+    isGuest: false,
+    isBanned: false,
+    connectionStatus: 'connected',
+  });
+  assert.equal(lockedGate.allowed, true);
+});
+

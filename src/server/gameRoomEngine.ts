@@ -28,6 +28,8 @@ import type {
   DomainExpansionState,
   FrozenWaterZone,
   GameModeId,
+  GunPickupDropState,
+  GunWeaponId,
   HeadlockState,
   JudgementSpearState,
   KoCause,
@@ -41,6 +43,7 @@ import type {
   RoomState,
   ServerMessage,
   SkinId,
+  SupplyChestState,
   TacticalItemKind,
   TeamId,
   TelegraphKind,
@@ -70,7 +73,9 @@ import {
   isJtinsullenTag,
   resolveObstacleCollisions,
 } from '../shared/gameData.ts';
+import { EMOTE_BY_ID, isEmoteId } from '../shared/emotes.ts';
 import { AWAKENING_CONFIG, getAwakenedAbility } from '../shared/awakeningConfig.ts';
+import { resolveSkinVfxPalette } from '../shared/skinVfxPalettes.ts';
 import {
   CATACOMB_ZOMBIE_RESPAWN_SEC,
   CATACOMB_ZOMBIE_SPAWNS,
@@ -87,7 +92,9 @@ import {
   computeStraightLineAimVector,
   computeVolleyProjectileDamage,
   findBestEnemyClusterTarget,
+  pickRandomMapPool,
   reflectVelocityOffCircularBoundary,
+  resolveArenaPoolVoteWinner,
   resolveCappedStunDuration,
   resolveMapVoteWinner,
   resolveProjectileHitRadius,
@@ -116,6 +123,14 @@ import {
   refreshDummyDps,
   resetDummyDpsTracker,
 } from '../game/dummyDps.ts';
+import {
+  GUN_SUPPLY_DROP_INTERVAL_SEC,
+  GUN_WEAPONS,
+  generateGunHavocSpawnPoints,
+  getGunHavocWaveLoot,
+  getGunWeaponSpec,
+  isGunHavocMode,
+} from '../game/gunHavocLogic.ts';
 import type {
   AwakeningActor,
   AwakeningHostHelpers,
@@ -189,6 +204,11 @@ interface InternalActor extends AwakeningActor {
   khenUltPendingCd?: number;
   ascendedCooldownPaused?: boolean;
   cloneSwapCooldown?: number;
+  gunId?: GunWeaponId;
+  gunAmmo?: number;
+  gunMaxAmmo?: number;
+  flashBlindTimer?: number;
+  inSmokeCloud?: boolean;
 }
 
 interface InternalProjectile extends ProjectileState {
@@ -288,6 +308,10 @@ interface RoomInstance extends DomainModeRoomState {
   victoryDelayTimer: number;
   winnerId: string | null;
   mapVotes: Record<string, MapId>;
+  mapVotePool: MapId[];
+  mapVoteRemaining: number;
+  mapVoteContext: 'initial' | 'nextRound';
+  botWins: number;
   players: InternalPlayer[];
   actors: InternalActor[];
   initialActorCount: number;
@@ -336,6 +360,10 @@ interface RoomInstance extends DomainModeRoomState {
   awakeningDelayedHits: AwakeningRoomState['awakeningDelayedHits'];
   lastSnapshotBroadcastMs: number;
   obstaclesDirty: boolean;
+  supplyChests: SupplyChestState[];
+  gunDrops: GunPickupDropState[];
+  nextSupplyDropAt: number;
+  supplyWave: number;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -458,6 +486,9 @@ export class GameRoomEngine {
       roundWinnerId: room.roundWinnerId,
       winnerId: room.winnerId,
       mapVotes: { ...room.mapVotes },
+      mapVotePool: [...room.mapVotePool],
+      mapVoteRemaining: Number(room.mapVoteRemaining.toFixed(1)),
+      mapVoteContext: room.mapVoteContext,
       players: room.players.map((p) => ({
         playerId: p.playerId,
         slotIndex: p.slotIndex,
@@ -494,7 +525,7 @@ export class GameRoomEngine {
 
       const playerId = makeId('p');
       const reconnectToken = makeId('tok');
-      const name = (msg.playerName || 'Player 1').trim().slice(0, 14) || 'Player 1';
+      const name = (msg.playerName || 'Player 1').trim().slice(0, 20) || 'Player 1';
       const defaultFighter = FIGHTERS[0].id;
 
       const isTrainingMode = Boolean(msg.isTrainingMode);
@@ -513,11 +544,15 @@ export class GameRoomEngine {
         countdown: 2.0,
         matchTime: 0,
         roundNumber: 1,
-        winsToWin: isSolo || isTrainingMode || gameMode !== 'classic' ? 1 : 3,
+        winsToWin: isTrainingMode || gameMode !== 'classic' ? 1 : 3,
         roundWinnerId: null,
         victoryDelayTimer: 0,
         winnerId: null,
         mapVotes: {},
+        mapVotePool: [],
+        mapVoteRemaining: 0,
+        mapVoteContext: 'initial',
+        botWins: 0,
         players: [
           {
             playerId,
@@ -580,6 +615,10 @@ export class GameRoomEngine {
         awakeningDelayedHits: [],
         lastSnapshotBroadcastMs: 0,
         obstaclesDirty: true,
+        supplyChests: [],
+        gunDrops: [],
+        nextSupplyDropAt: GUN_SUPPLY_DROP_INTERVAL_SEC,
+        supplyWave: 0,
       };
 
       this.rooms.set(code, room);
@@ -654,7 +693,7 @@ export class GameRoomEngine {
 
       const playerId = makeId('p');
       const reconnectToken = makeId('tok');
-      const name = (msg.playerName || `Player ${nextSlot + 1}`).trim().slice(0, 14) || `Player ${nextSlot + 1}`;
+      const name = (msg.playerName || `Player ${nextSlot + 1}`).trim().slice(0, 20) || `Player ${nextSlot + 1}`;
 
       room.players.push({
         playerId,
@@ -752,21 +791,39 @@ export class GameRoomEngine {
     }
 
     if (msg.type === 'room:voteMap') {
-      if (room.phase !== 'lobby') return;
+      if (room.phase !== 'lobby' && room.phase !== 'mapVote') return;
       if (MAP_BY_ID[msg.mapId]) {
+        if (room.phase === 'mapVote' && room.mapVotePool.length > 0 && !room.mapVotePool.includes(msg.mapId)) {
+          return;
+        }
         room.mapVotes[player.playerId] = msg.mapId;
-        room.mapId = resolveMapVoteWinner(room.mapVotes, room.hostId, room.mapId);
+        room.mapId =
+          room.phase === 'mapVote' && room.mapVotePool.length > 0
+            ? resolveArenaPoolVoteWinner(room.mapVotePool, room.mapVotes)
+            : resolveMapVoteWinner(room.mapVotes, room.hostId, room.mapId);
         this.broadcastRoomState(room);
       }
       return;
     }
 
     if (msg.type === 'room:selectMode') {
-      if (room.phase !== 'lobby' || room.isTrainingMode) return;
+      if ((room.phase !== 'lobby' && room.phase !== 'victory') || room.isTrainingMode) return;
       if (player.playerId !== room.hostId) return;
       if (GAME_MODE_BY_ID[msg.gameMode]) {
         room.gameMode = msg.gameMode;
-        room.winsToWin = room.isSoloPractice || room.isTrainingMode || room.gameMode !== 'classic' ? 1 : 3;
+        if (room.phase === 'lobby') {
+          room.winsToWin = room.isTrainingMode || room.gameMode !== 'classic' ? 1 : 3;
+        }
+        this.broadcastRoomState(room);
+      }
+      return;
+    }
+
+    if (msg.type === 'room:setRounds') {
+      if ((room.phase !== 'lobby' && room.phase !== 'victory') || room.isTrainingMode) return;
+      if (player.playerId !== room.hostId) return;
+      if (msg.winsToWin === 1 || msg.winsToWin === 2 || msg.winsToWin === 3) {
+        room.winsToWin = msg.winsToWin;
         this.broadcastRoomState(room);
       }
       return;
@@ -777,6 +834,20 @@ export class GameRoomEngine {
       player.ready = Boolean(msg.ready);
       this.broadcastRoomState(room);
       this.checkAutoStart(room);
+      return;
+    }
+
+    if (msg.type === 'room:startVote') {
+      if (room.phase !== 'lobby') return;
+      if (player.playerId !== room.hostId) return;
+      if (!room.isSoloPractice && !room.isTrainingMode && room.players.length < 2) {
+        this.send(ws, {
+          type: 'room:error',
+          message: 'Wait for at least 2 players to join, or start a Vs. Bot / Training room.',
+        });
+        return;
+      }
+      this.startMapVote(room);
       return;
     }
 
@@ -798,6 +869,11 @@ export class GameRoomEngine {
       if (room.phase !== 'victory') return;
       if (player.playerId !== room.hostId) return;
       room.phase = 'lobby';
+      room.mapVotes = {};
+      room.mapVotePool = [];
+      room.mapVoteRemaining = 0;
+      room.mapVoteContext = 'initial';
+      room.botWins = 0;
       room.winnerId = null;
       room.roundWinnerId = null;
       room.roundNumber = 1;
@@ -834,6 +910,10 @@ export class GameRoomEngine {
       room.stormTickTimer = 0;
       room.pendingEvents = [];
       room.lastInputSeq = {};
+      room.supplyChests = [];
+      room.gunDrops = [];
+      room.nextSupplyDropAt = GUN_SUPPLY_DROP_INTERVAL_SEC;
+      room.supplyWave = 0;
       resetRoomAwakeningState(room);
       for (const p of room.players) {
         p.ready = false;
@@ -863,9 +943,11 @@ export class GameRoomEngine {
     }
 
     if (msg.type === 'game:domainActivate') {
+      if (isGunHavocMode(room.gameMode)) return;
       if (room.phase !== 'combat' || room.awakeningPhase === 'CUTSCENE') return;
       const actor = room.actors.find((a) => a.playerId === player.playerId);
       if (!actor) return;
+      this.clearActorEmote(actor);
       if (handleDomainActivate(room, actor, this.getAwakeningHelpers())) {
         this.broadcastSnapshot(room);
       }
@@ -924,14 +1006,67 @@ export class GameRoomEngine {
       if (msg.blockHeld !== undefined) {
         actor.blockHeld = Boolean(msg.blockHeld);
       }
+      if (Math.hypot(actor.moveX, actor.moveZ) > 0.05 || msg.blockHeld) {
+        this.clearActorEmote(actor);
+      }
+      return;
+    }
+
+    if (msg.type === 'game:emote') {
+      if ((room.phase !== 'combat' && room.phase !== 'roundEnd') || room.awakeningPhase === 'CUTSCENE') return;
+      const actor = room.actors.find((a) => a.playerId === player.playerId);
+      if (!actor || actor.isKO || actor.channelKind !== null) return;
+      if (
+        actor.actionState === 'stagger' ||
+        actor.actionState === 'clash' ||
+        actor.actionState === 'headlock'
+      ) {
+        return;
+      }
+      if (!msg.emoteId || !isEmoteId(msg.emoteId) || actor.activeEmote === msg.emoteId) {
+        this.clearActorEmote(actor);
+        this.broadcastSnapshot(room);
+        return;
+      }
+      if (
+        actor.actionState !== 'idle' &&
+        actor.actionState !== 'move' &&
+        actor.actionState !== 'jump'
+      ) {
+        return;
+      }
+      actor.activeEmote = msg.emoteId;
+      actor.activeEmoteStartMs = Math.round(room.matchTime * 1000);
+      actor.vx = 0;
+      actor.vz = 0;
+      if (actor.actionState === 'move') {
+        actor.actionState = actor.grounded ? 'idle' : 'jump';
+      }
+      this.pushEvent(room, {
+        kind: 'emoteStart',
+        attackerId: actor.playerId,
+        fighterId: actor.fighterId,
+        skinId: actor.skinId,
+        emoteId: msg.emoteId,
+        x: actor.x,
+        y: actor.y + 1.15,
+        z: actor.z,
+        dirX: Math.sin(actor.rotY),
+        dirZ: Math.cos(actor.rotY),
+        colorHex: resolveSkinVfxPalette(actor.fighterId, actor.skinId).primaryHex,
+        callout: EMOTE_BY_ID[msg.emoteId].calloutText,
+      });
+      this.broadcastSnapshot(room);
       return;
     }
 
     if (msg.type === 'game:toggleFlight') {
+      if (isGunHavocMode(room.gameMode)) return;
       if (room.phase !== 'combat' || room.awakeningPhase === 'CUTSCENE') return;
       const actor = room.actors.find((a) => a.playerId === player.playerId);
       if (!actor || actor.isKO || actor.channelKind) return;
       if (actor.actionState === 'stagger' || actor.actionState === 'clash' || actor.actionState === 'headlock') return;
+      this.clearActorEmote(actor);
       const cdDur =
         actor.fighterId === 'marjohn' ? AWAKENING_CONFIG.MARJOHN_FLIGHT_COOLDOWN_SEC : 10.0;
       if (actor.isFlying) {
@@ -1099,10 +1234,11 @@ export class GameRoomEngine {
             attackerId: npcActor.playerId,
             targetId: actor.playerId,
             fighterId: npcActor.fighterId,
+            skinId: npcActor.skinId,
             x: npcActor.x,
             y: npcActor.y + 1.4,
             z: npcActor.z,
-            colorHex: FIGHTER_BY_ID[npcActor.fighterId].hex,
+            colorHex: resolveSkinVfxPalette(npcActor.fighterId, npcActor.skinId).primaryHex,
             hitStopMs: 65,
             callout: `MIRROR DUEL: ${FIGHTER_BY_ID[npcActor.fighterId].name} (200 HP)!`,
           });
@@ -1196,6 +1332,8 @@ export class GameRoomEngine {
       }
       if (room.phase === 'lobby') {
         room.mapId = resolveMapVoteWinner(room.mapVotes, room.hostId, room.mapId);
+      } else if (room.phase === 'mapVote' && room.mapVotePool.length > 0) {
+        room.mapId = resolveArenaPoolVoteWinner(room.mapVotePool, room.mapVotes);
       }
       if (!room.isSoloPractice && !room.isTrainingMode && room.phase !== 'lobby' && room.phase !== 'victory' && room.players.length < 2) {
         room.phase = 'victory';
@@ -1211,12 +1349,26 @@ export class GameRoomEngine {
 
   private checkAutoStart(room: RoomInstance): void {
     if (room.phase !== 'lobby') return;
-    const minPlayers = room.isSoloPractice || room.isTrainingMode ? 1 : 2;
-    if (room.players.length < minPlayers) return;
+    if (room.players.length < 2) return;
     const allReady = room.players.every((p) => p.ready);
     if (allReady) {
-      this.startCountdown(room);
+      this.startMapVote(room);
     }
+  }
+
+  private startMapVote(room: RoomInstance, context: 'initial' | 'nextRound' = 'initial'): void {
+    const allMapIds = MAPS.map((m) => m.id);
+    const preferredPool =
+      context === 'nextRound'
+        ? allMapIds.filter((id) => id !== room.mapId)
+        : allMapIds;
+    room.mapVotePool = pickRandomMapPool(preferredPool.length >= 4 ? preferredPool : allMapIds, 4);
+    room.mapVotes = {};
+    room.mapVoteContext = context;
+    room.mapId = room.mapVotePool[0] ?? 'shibuya';
+    room.phase = 'mapVote';
+    room.mapVoteRemaining = 5.0;
+    this.broadcastRoomState(room);
   }
 
   private createActorFromParticipant(
@@ -1230,6 +1382,7 @@ export class GameRoomEngine {
     const isRaidBoss = p.team === 'boss';
     const maxHp = p.isDummy ? 9999 : isRaidBoss ? Math.round(spec.maxHp * 3.5) : spec.maxHp;
     const isSuddenDeath = room.gameMode === 'sudden_death' && !p.isDummy;
+    const isGunHavoc = isGunHavocMode(room.gameMode);
     return {
       playerId: p.playerId,
       slotIndex: p.slotIndex,
@@ -1257,7 +1410,7 @@ export class GameRoomEngine {
       stagger: 0,
       isStunned: false,
       stunImmunityTimer: 0,
-      domainGauge: isSuddenDeath ? 100 : 0,
+      domainGauge: isGunHavoc ? 0 : isSuddenDeath ? 100 : 0,
       domainJackpotActive: false,
       domainJackpotHits: 0,
       isOverdrive: false,
@@ -1287,8 +1440,8 @@ export class GameRoomEngine {
       dashMaxCharges: 1,
       dashRechargeRemaining: 0,
       isFlying: false,
-      flightRemaining: p.fighterId === 'jm' ? 7.0 : 0,
-      flightMax: p.fighterId === 'jm' ? 7.0 : 0,
+      flightRemaining: !isGunHavoc && p.fighterId === 'jm' ? 7.0 : 0,
+      flightMax: !isGunHavoc && p.fighterId === 'jm' ? 7.0 : 0,
       flightCooldown: 0,
       speedBoostTimer: 0,
       superArmor: false,
@@ -1373,7 +1526,18 @@ export class GameRoomEngine {
       dashCooldownMult: 1.0,
       permanentMaxHpStacks: 0,
       isNpcBoss: false,
+      activeEmote: null,
+      activeEmoteStartMs: 0,
+      gunId: 'knife',
+      gunAmmo: 0,
+      gunMaxAmmo: 0,
+      flashBlindTimer: 0,
+      inSmokeCloud: false,
     };
+  }
+
+  private clearActorEmote(actor: InternalActor): void {
+    actor.activeEmote = null;
   }
 
   private syncTrainingDummy(room: RoomInstance): void {
@@ -1415,7 +1579,9 @@ export class GameRoomEngine {
   }
 
   private startCountdown(room: RoomInstance): void {
-    if (Object.keys(room.mapVotes).length > 0) {
+    if (room.phase === 'mapVote' && room.mapVotePool.length > 0) {
+      room.mapId = resolveArenaPoolVoteWinner(room.mapVotePool, room.mapVotes);
+    } else if (Object.keys(room.mapVotes).length > 0) {
       room.mapId = resolveMapVoteWinner(room.mapVotes, room.hostId, room.mapId);
     }
     room.phase = 'countdown';
@@ -1457,48 +1623,77 @@ export class GameRoomEngine {
     room.turrets = [];
     room.zombies = [];
     room.catacombRespawnTimer = 0;
-    if (room.mapId === 'meadow') {
+    if (room.mapId === 'meadow' && !isGunHavocMode(room.gameMode)) {
       this.spawnCatacombZombies(room);
     }
     room.abyssalClones = [];
     room.judgementSpears = [];
     room.templeNpc = null;
 
-    room.pickups = getMapPickupSpawns(room.mapId).map((sp) => {
-      const probeY = sp.y !== undefined ? sp.y + 0.45 : 0.5;
-      const baseY = getObstacleSupportY(room.mapId, sp.x, probeY, sp.z, 0.2, room.obstacles) + 0.65;
-      return {
-        id: sp.id,
-        kind: sp.kind,
-        x: sp.x,
-        y: baseY,
-        z: sp.z,
-        homeX: sp.x,
-        homeY: baseY,
-        homeZ: sp.z,
-        active: true,
-        magnetTargetId: null,
-        respawnTimer: 0,
-      };
-    });
+    room.supplyChests = [];
+    room.gunDrops = [];
+    room.nextSupplyDropAt = GUN_SUPPLY_DROP_INTERVAL_SEC;
+    room.supplyWave = 0;
 
-    room.itemDrops = getMapItemDropSpawns(room.mapId).map((sp) => {
-      const probeY = sp.y !== undefined ? sp.y + 0.45 : 0.5;
-      const baseY = getObstacleSupportY(room.mapId, sp.x, probeY, sp.z, 0.2, room.obstacles) + 0.68;
-      return {
-        id: sp.id,
-        kind: sp.kind,
-        x: sp.x,
-        y: baseY,
-        z: sp.z,
-        homeX: sp.x,
-        homeY: baseY,
-        homeZ: sp.z,
-        active: true,
-        magnetTargetId: null,
-        respawnTimer: 0,
-      };
-    });
+    if (isGunHavocMode(room.gameMode)) {
+      room.pickups = getMapPickupSpawns(room.mapId)
+        .filter((sp) => sp.kind === 'health')
+        .map((sp) => {
+          const probeY = sp.y !== undefined ? sp.y + 0.45 : 0.5;
+          const baseY = getObstacleSupportY(room.mapId, sp.x, probeY, sp.z, 0.2, room.obstacles) + 0.65;
+          return {
+            id: sp.id,
+            kind: sp.kind,
+            x: sp.x,
+            y: baseY,
+            z: sp.z,
+            homeX: sp.x,
+            homeY: baseY,
+            homeZ: sp.z,
+            active: true,
+            magnetTargetId: null,
+            respawnTimer: 0,
+          };
+        });
+      room.itemDrops = [];
+      this.spawnGunHavocWave(room, 0, matchSeed, false);
+    } else {
+      room.pickups = getMapPickupSpawns(room.mapId).map((sp) => {
+        const probeY = sp.y !== undefined ? sp.y + 0.45 : 0.5;
+        const baseY = getObstacleSupportY(room.mapId, sp.x, probeY, sp.z, 0.2, room.obstacles) + 0.65;
+        return {
+          id: sp.id,
+          kind: sp.kind,
+          x: sp.x,
+          y: baseY,
+          z: sp.z,
+          homeX: sp.x,
+          homeY: baseY,
+          homeZ: sp.z,
+          active: true,
+          magnetTargetId: null,
+          respawnTimer: 0,
+        };
+      });
+
+      room.itemDrops = getMapItemDropSpawns(room.mapId).map((sp) => {
+        const probeY = sp.y !== undefined ? sp.y + 0.45 : 0.5;
+        const baseY = getObstacleSupportY(room.mapId, sp.x, probeY, sp.z, 0.2, room.obstacles) + 0.68;
+        return {
+          id: sp.id,
+          kind: sp.kind,
+          x: sp.x,
+          y: baseY,
+          z: sp.z,
+          homeX: sp.x,
+          homeY: baseY,
+          homeZ: sp.z,
+          active: true,
+          magnetTargetId: null,
+          respawnTimer: 0,
+        };
+      });
+    }
 
     const participants: RoomPlayer[] = room.players.map((p) => ({ ...p, team: undefined }));
     if (room.isTrainingMode && room.trainingConfig.dummyEnabled) {
@@ -1567,7 +1762,7 @@ export class GameRoomEngine {
             skinId: 'classic',
             ready: true,
             connected: true,
-            wins: 0,
+            wins: room.botWins,
             isBot: true,
           });
         }
@@ -1595,8 +1790,8 @@ export class GameRoomEngine {
     });
     room.initialActorCount = room.actors.filter((a) => !a.isDummy && !a.isNpcBoss).length;
 
-    // Sunken Bamboo Temple: 100% guaranteed spawn rate 200-HP interactive NPC Duel Boss
-    if (room.mapId === 'temple' && !room.isTrainingMode && rollTempleNpcSpawn()) {
+    // Sunken Bamboo Temple: 100% guaranteed spawn rate 200-HP interactive NPC Duel Boss (excluded in Gun Supply Havoc)
+    if (room.mapId === 'temple' && !room.isTrainingMode && !isGunHavocMode(room.gameMode) && rollTempleNpcSpawn()) {
       const basePlayerFighter = room.players[0]?.fighterId ?? 'jm';
       const npcActor = this.createActorFromParticipant(
         room,
@@ -1764,6 +1959,7 @@ export class GameRoomEngine {
     }
     if (actor.isFlying || actor.channelKind) return;
     if (!actor.grounded) return;
+    this.clearActorEmote(actor);
     const isGravityBoost = room.battleEvent?.kind === 'gravity';
     actor.yVel = isGravityBoost ? 13.6 : 10.8;
     actor.grounded = false;
@@ -1774,10 +1970,11 @@ export class GameRoomEngine {
       kind: 'jump',
       attackerId: actor.playerId,
       fighterId: actor.fighterId,
+      skinId: actor.skinId,
       x: actor.x,
       y: actor.y + 0.1,
       z: actor.z,
-      colorHex: FIGHTER_BY_ID[actor.fighterId].hex,
+      colorHex: resolveSkinVfxPalette(actor.fighterId, actor.skinId).primaryHex,
     });
   }
 
@@ -1803,6 +2000,7 @@ export class GameRoomEngine {
     const dashStamina = 14;
     if (actor.stamina < dashStamina) return;
 
+    this.clearActorEmote(actor);
     this.clearActorTelegraph(room, actor);
     actor.stamina = clamp(actor.stamina - dashStamina, 0, actor.maxStamina);
     const inKhenVoid =
@@ -1858,6 +2056,7 @@ export class GameRoomEngine {
       kind: 'dash',
       attackerId: actor.playerId,
       fighterId: actor.fighterId,
+      skinId: actor.skinId,
       x: actor.x,
       y: actor.y + 0.9,
       z: actor.z,
@@ -1866,7 +2065,7 @@ export class GameRoomEngine {
       originZ,
       dirX: fx,
       dirZ: fz,
-      colorHex: FIGHTER_BY_ID[actor.fighterId].hex,
+      colorHex: resolveSkinVfxPalette(actor.fighterId, actor.skinId).primaryHex,
       frenzyInside: actor.frenzyInside,
     });
   }
@@ -1907,6 +2106,7 @@ export class GameRoomEngine {
     ) {
       return;
     }
+    this.clearActorEmote(actor);
 
     actor.stamina = clamp(actor.stamina - grabStaminaCost, 0, actor.maxStamina);
     actor.grabCooldown = 15.0;
@@ -1969,12 +2169,13 @@ export class GameRoomEngine {
           attackerId: target.playerId,
           targetId: actor.playerId,
           fighterId: target.fighterId,
+          skinId: target.skinId,
           x: actor.x,
           y: actor.y + 1.2,
           z: actor.z,
           dirX: -dirX,
           dirZ: -dirZ,
-          colorHex: FIGHTER_BY_ID[target.fighterId].hex,
+          colorHex: resolveSkinVfxPalette(target.fighterId, target.skinId).primaryHex,
           damage: 8,
           isCounter: true,
           rpsOutcome: 'strike_beats_grab',
@@ -1991,6 +2192,8 @@ export class GameRoomEngine {
       this.clearActorTelegraph(room, actor);
       this.clearActorTelegraph(room, target);
 
+      this.clearActorEmote(actor);
+      this.clearActorEmote(target);
       target.shieldActive = false;
       target.parryWindow = false;
       target.blockHeld = false;
@@ -2039,12 +2242,13 @@ export class GameRoomEngine {
         attackerId: actor.playerId,
         targetId: target.playerId,
         fighterId: actor.fighterId,
+        skinId: actor.skinId,
         x: target.x,
         y: target.y + 1.2,
         z: target.z,
         dirX,
         dirZ,
-        colorHex: spec.hex,
+        colorHex: resolveSkinVfxPalette(actor.fighterId, actor.skinId).primaryHex,
         isCrit: brokeGuard,
         hitStopMs: brokeGuard ? 65 : 40,
         rpsOutcome: wasParryWindow ? 'weak_to_grab' : brokeGuard ? 'grab_beats_parry' : undefined,
@@ -2100,12 +2304,13 @@ export class GameRoomEngine {
         attackerId: grabber.playerId,
         targetId: victim.playerId,
         fighterId: grabber.fighterId,
+        skinId: grabber.skinId,
         x: victim.x,
         y: victim.y + 1.15,
         z: victim.z,
         dirX,
         dirZ,
-        colorHex: FIGHTER_BY_ID[grabber.fighterId].hex,
+        colorHex: resolveSkinVfxPalette(grabber.fighterId, grabber.skinId).primaryHex,
         damage: dmg,
         isCrit: true,
         comboHit: grabber.comboCount,
@@ -2134,12 +2339,13 @@ export class GameRoomEngine {
         attackerId: victim.playerId,
         targetId: grabber.playerId,
         fighterId: victim.fighterId,
+        skinId: victim.skinId,
         x: (grabber.x + victim.x) * 0.5,
         y: victim.y + 1.15,
         z: (grabber.z + victim.z) * 0.5,
         dirX,
         dirZ,
-        colorHex: FIGHTER_BY_ID[victim.fighterId].hex,
+        colorHex: resolveSkinVfxPalette(victim.fighterId, victim.skinId).primaryHex,
         hitStopMs: 45,
       });
     }
@@ -2180,6 +2386,7 @@ export class GameRoomEngine {
     if (!itemKind) return;
     const spec = TACTICAL_ITEMS_BY_KIND[itemKind];
     if (!spec) return;
+    this.clearActorEmote(actor);
 
     if (itemKind === 'zombie_summoner') {
       if ((actor.itemCooldown ?? 0) > 0.05) return;
@@ -2417,6 +2624,95 @@ export class GameRoomEngine {
         colorHex: spec.colorHex,
         callout: 'GRAVITY VORTEX PULL!',
       });
+      return;
+    }
+
+    if (itemKind === 'frag_bomb') {
+      this.damageObstaclesInArea(room, tx, tz, radius + 0.75, 260, spec.colorHex);
+      this.pushEvent(room, {
+        kind: 'bombExplode',
+        attackerId: actor.playerId,
+        fighterId: actor.fighterId,
+        x: tx,
+        y: ty + 0.35,
+        z: tz,
+        originX: actor.x,
+        originY: actor.y + 1.2,
+        originZ: actor.z,
+        radius,
+        colorHex: spec.colorHex,
+        hitStopMs: 80,
+        callout: 'FRAG BOMB BLAST!',
+      });
+      for (const target of room.actors) {
+        if (target.playerId === actor.playerId || target.isKO) continue;
+        if (this.isTargetInvulnerablePeacefulNpc(room, target)) continue;
+        if (areActorsAllied(actor, target, room.gameMode)) continue;
+        const dx = target.x - tx;
+        const dz = target.z - tz;
+        const d = Math.hypot(dx, dz);
+        if (d <= radius) {
+          const nx = d > 0.05 ? dx / d : Math.sin(actor.rotY);
+          const nz = d > 0.05 ? dz / d : Math.cos(actor.rotY);
+          if (this.applyHit(room, actor, target, 38, 32, 13.0, nx, nz, spec.colorHex, true)) {
+            target.yVel = Math.max(target.yVel, 7.4);
+            target.grounded = false;
+          }
+        }
+      }
+      return;
+    }
+
+    if (itemKind === 'smoke_bomb') {
+      this.spawnZone(room, actor, 'smokeCloud', tx, ty, tz, radius, 7.5, spec.colorHex);
+      this.pushEvent(room, {
+        kind: 'smokeDetonate',
+        attackerId: actor.playerId,
+        fighterId: actor.fighterId,
+        x: tx,
+        y: ty + 0.35,
+        z: tz,
+        originX: actor.x,
+        originY: actor.y + 1.2,
+        originZ: actor.z,
+        radius,
+        colorHex: spec.colorHex,
+        callout: 'SMOKE CLOUD DEPLOYED!',
+      });
+      return;
+    }
+
+    if (itemKind === 'flashbang') {
+      this.pushEvent(room, {
+        kind: 'flashbang',
+        attackerId: actor.playerId,
+        fighterId: actor.fighterId,
+        x: tx,
+        y: ty + 0.65,
+        z: tz,
+        originX: actor.x,
+        originY: actor.y + 1.2,
+        originZ: actor.z,
+        radius,
+        colorHex: spec.colorHex,
+        hitStopMs: 45,
+        callout: 'FLASHBANG · ENEMIES BLINDED!',
+      });
+      for (const target of room.actors) {
+        if (target.playerId === actor.playerId || target.isKO) continue;
+        if (this.isTargetInvulnerablePeacefulNpc(room, target)) continue;
+        if (areActorsAllied(actor, target, room.gameMode)) continue;
+        const dx = target.x - tx;
+        const dz = target.z - tz;
+        const d = Math.hypot(dx, dz);
+        if (d <= radius) {
+          target.flashBlindTimer = Math.max(target.flashBlindTimer ?? 0, 3.2);
+          const nx = d > 0.05 ? dx / d : Math.sin(actor.rotY);
+          const nz = d > 0.05 ? dz / d : Math.cos(actor.rotY);
+          this.applyHit(room, actor, target, 4, 24, 3.0, nx, nz, spec.colorHex, false);
+          applyDirectStun(target, 0.55);
+        }
+      }
     }
   }
 
@@ -2494,6 +2790,7 @@ export class GameRoomEngine {
       id,
       ownerId: actor.playerId,
       fighterId: actor.fighterId,
+      skinId: actor.skinId,
       kind,
       x,
       y,
@@ -2551,6 +2848,7 @@ export class GameRoomEngine {
 
   private executeStage2Skill(room: RoomInstance, actor: InternalActor): void {
     const spec = FIGHTER_BY_ID[actor.fighterId];
+    const pal = resolveSkinVfxPalette(actor.fighterId, actor.skinId);
     const ab = spec.abilities[3];
     const pendingCd = actor.stage2PendingCooldown > 0 ? actor.stage2PendingCooldown : ab.cooldown;
     actor.stage2Slot = null;
@@ -2588,11 +2886,12 @@ export class GameRoomEngine {
         kind: 'lightning',
         attackerId: actor.playerId,
         fighterId: 'marjohn',
+        skinId: actor.skinId,
         x: cx,
         y: groundY + 0.25,
         z: cz,
         radius: hitRadius,
-        colorHex: 0x38bdf8,
+        colorHex: pal.secondaryHex,
         hitStopMs: 75,
         abilitySlot: 3,
         callout: 'THUNDER STRIKE!',
@@ -2601,11 +2900,12 @@ export class GameRoomEngine {
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: 'marjohn',
+        skinId: actor.skinId,
         x: cx,
         y: groundY + 0.15,
         z: cz,
         radius: hitRadius,
-        colorHex: 0x38bdf8,
+        colorHex: pal.primaryHex,
         abilitySlot: 3,
         isComboLink: true,
       });
@@ -2625,7 +2925,7 @@ export class GameRoomEngine {
             5.0,
             d > 0.05 ? (target.x - cx) / d : 0,
             d > 0.05 ? (target.z - cz) / d : 1,
-            0x38bdf8,
+            pal.secondaryHex,
             true,
             false,
             false,
@@ -2639,8 +2939,8 @@ export class GameRoomEngine {
           }
         }
       }
-      this.damageAbyssalClonesInArea(room, actor, cx, cz, hitRadius, baseDmg, 0x38bdf8);
-      this.damageZombiesInArea(room, actor, cx, cz, hitRadius, baseDmg, 0x38bdf8);
+      this.damageAbyssalClonesInArea(room, actor, cx, cz, hitRadius, baseDmg, pal.secondaryHex);
+      this.damageZombiesInArea(room, actor, cx, cz, hitRadius, baseDmg, pal.secondaryHex);
       return;
     }
 
@@ -2678,18 +2978,19 @@ export class GameRoomEngine {
         0,
         0,
         ab.windup,
-        spec.hex
+        pal.primaryHex
       );
       this.pushEvent(room, {
         kind: 'cast',
         attackerId: actor.playerId,
         fighterId: 'prime',
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 1.0,
         z: actor.z,
         dirX: fx,
         dirZ: fz,
-        colorHex: spec.hex,
+        colorHex: pal.primaryHex,
         abilitySlot: 3,
         isComboLink: true,
         callout: 'CRATER SLAM!',
@@ -2722,13 +3023,14 @@ export class GameRoomEngine {
         kind: 'trapTrigger',
         attackerId: actor.playerId,
         fighterId: 'khen',
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 1.0,
         z: actor.z,
         originX,
         originY: originY + 1.0,
         originZ,
-        colorHex: spec.hex,
+        colorHex: pal.primaryHex,
         abilitySlot: 3,
         isComboLink: true,
         callout: 'SHADOW SWAP!',
@@ -2737,13 +3039,14 @@ export class GameRoomEngine {
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: 'khen',
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 0.15,
         z: actor.z,
         originX,
         originY: originY + 0.9,
         originZ,
-        colorHex: spec.hex,
+        colorHex: pal.primaryHex,
         abilitySlot: 3,
         isComboLink: true,
       });
@@ -2762,7 +3065,7 @@ export class GameRoomEngine {
             8.0,
             d > 0.05 ? (target.x - actor.x) / d : 0,
             d > 0.05 ? (target.z - actor.z) / d : 1,
-            spec.hex,
+            pal.primaryHex,
             true,
             false,
             false,
@@ -2798,18 +3101,19 @@ export class GameRoomEngine {
       actor.actionTimer = 0.34;
       actor.windupTriggered = true;
       actor.landedCurrentAction = true;
-      this.damageObstaclesInArea(room, impactX, impactZ, 4.4, 28, spec.hex);
+      this.damageObstaclesInArea(room, impactX, impactZ, 4.4, 28, pal.primaryHex);
       this.pushEvent(room, {
         kind: 'craterSlam',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: impactX,
         y: floorY + 0.3,
         z: impactZ,
         dirX: fx,
         dirZ: fz,
         radius: 4.4,
-        colorHex: spec.hex,
+        colorHex: pal.primaryHex,
         abilitySlot: 3,
         isComboLink: true,
         hitStopMs: 65,
@@ -2829,7 +3133,7 @@ export class GameRoomEngine {
             1.4,
             fx,
             fz,
-            spec.hex,
+            pal.primaryHex,
             true,
             false,
             false,
@@ -2862,21 +3166,25 @@ export class GameRoomEngine {
     if (room.awakeningPhase === 'CUTSCENE') return;
     if (actor.channelKind === 'jm_sky_peak' && slot === 0 && !actor.isKO) {
       actor.skyComboMashes = (actor.skyComboMashes ?? 0) + 1;
+      const jmPal = resolveSkinVfxPalette('jm', actor.skinId);
       this.pushEvent(room, {
         kind: 'skyComboStep',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 1.15,
         z: actor.z,
-        colorHex: 0xfef08a,
+        colorHex: jmPal.coreHex,
         abilitySlot: 4,
       });
       return;
     }
     if (actor.isKO || actor.channelKind !== null || actor.actionState === 'clash' || actor.actionState === 'whiff' || actor.actionState === 'headlock') return;
     if (actor.actionState === 'stagger') return;
+    this.clearActorEmote(actor);
     if (room.activeDomainClash && slot >= 2) return;
+    if (isGunHavocMode(room.gameMode) && slot >= 2) return;
     if (actor.silencedTimer > 0 && slot >= 2) return;
     if (slot === 6 && !actor.awakened) return;
     if (slot === 7 && !hasAscendedAbility(actor.skinId)) return;
@@ -2919,7 +3227,7 @@ export class GameRoomEngine {
           originX: oldAx,
           originY: oldAy + 1.0,
           originZ: oldAz,
-          colorHex: 0xa855f7,
+          colorHex: resolveSkinVfxPalette('khen', actor.skinId).primaryHex,
           abilitySlot: 7,
           callout: 'ABYSSAL SWAP!',
         });
@@ -2972,15 +3280,34 @@ export class GameRoomEngine {
       return;
     }
 
+    const isGunHavocM1 = isGunHavocMode(room.gameMode) && slot === 0;
+    const gunM1Spec = isGunHavocM1 ? getGunWeaponSpec(actor.gunId) : null;
+
     if ((actor.cooldowns[slot] ?? 0) > 0.01) return;
 
     const spec = FIGHTER_BY_ID[actor.fighterId];
     const awAb =
-      actor.awakened && (slot === 0 || slot === 2 || slot === 3 || slot === 4 || slot === 6)
+      !isGunHavocMode(room.gameMode) &&
+      actor.awakened &&
+      (slot === 0 || slot === 2 || slot === 3 || slot === 4 || slot === 6)
         ? getAwakenedAbility(actor.fighterId, slot as 0 | 2 | 3 | 4 | 6)
         : null;
     const baseIdx = slot === 6 ? 4 : slot === 5 || slot === 7 ? 4 : slot;
-    const ab = awAb
+    const ab = gunM1Spec
+      ? {
+          ...spec.abilities[0],
+          name: gunM1Spec.label,
+          damage: gunM1Spec.damage,
+          staggerDamage: gunM1Spec.staggerDamage,
+          knockback: gunM1Spec.knockback,
+          cooldown: gunM1Spec.cooldown,
+          windup: gunM1Spec.windup,
+          duration: gunM1Spec.duration,
+          range: gunM1Spec.range,
+          manaCost: 0,
+          staminaCost: 0,
+        }
+      : awAb
       ? {
           ...awAb,
           manaCost: awAb.chiCost,
@@ -2992,15 +3319,17 @@ export class GameRoomEngine {
       ? ASCENDED_ABILITIES[actor.fighterId]
       : spec.abilities[baseIdx];
 
-    const costRes = computeAbilityResourceCost(
-      { manaCost: ab.manaCost, staminaCost: ab.staminaCost },
-      {
-        awakened: actor.awakened,
-        counterFlowActive: actor.counterFlowActive,
-        slot,
-        holdHeavy,
-      }
-    );
+    const costRes = gunM1Spec
+      ? { reqMana: 0, reqStam: 0 }
+      : computeAbilityResourceCost(
+          { manaCost: ab.manaCost, staminaCost: ab.staminaCost },
+          {
+            awakened: actor.awakened,
+            counterFlowActive: actor.counterFlowActive,
+            slot,
+            holdHeavy,
+          }
+        );
     const isJmSanctuaryUlt =
       actor.fighterId === 'jm' &&
       slot === 6 &&
@@ -3010,8 +3339,8 @@ export class GameRoomEngine {
       actor.fighterId === 'damen' &&
       Boolean(actor.domainJackpotActive) &&
       room.activeDomain?.ownerId === actor.playerId;
-    const reqMana = isJmSanctuaryUlt || isDamenJackpot || isKhenUltSecondDash ? 0 : costRes.reqMana;
-    const reqStam = isDamenJackpot || isKhenUltSecondDash ? 0 : costRes.reqStam;
+    const reqMana = gunM1Spec || isJmSanctuaryUlt || isDamenJackpot || isKhenUltSecondDash ? 0 : costRes.reqMana;
+    const reqStam = gunM1Spec || isDamenJackpot || isKhenUltSecondDash ? 0 : costRes.reqStam;
 
     if (actor.mana < reqMana || actor.stamina < reqStam) return;
 
@@ -3019,7 +3348,7 @@ export class GameRoomEngine {
     actor.stamina = clamp(actor.stamina - reqStam, 0, actor.maxStamina);
 
     // Check Clash Trigger against nearby incoming Ultimate!
-    if (slot === 1 || slot === 0) {
+    if ((slot === 1 || slot === 0) && !isGunHavocMode(room.gameMode)) {
       const ultAttacker = room.actors.find(
         (other) =>
           other.playerId !== actor.playerId &&
@@ -3044,7 +3373,7 @@ export class GameRoomEngine {
         actor,
         rawAimX,
         rawAimZ,
-        slot === 0 ? Math.max(ab.range, 16.0) : (ab.aimRange ?? 9.5)
+        slot === 0 ? Math.max(ab.range, 28.0) : (ab.aimRange ?? 9.5)
       );
     } else if (slot === 6 && actor.awakened && actor.fighterId === 'khen') {
       clampedAim = findBestEnemyClusterTarget(
@@ -3058,7 +3387,11 @@ export class GameRoomEngine {
     }
 
     const searchRange =
-      slot === 0
+      gunM1Spec
+        ? gunM1Spec.isMelee
+          ? gunM1Spec.range + 1.5
+          : gunM1Spec.range
+        : slot === 0
         ? actor.fighterId === 'jm' && actor.isFlying
           ? 18.0
           : actor.fighterId === 'damen'
@@ -3098,14 +3431,15 @@ export class GameRoomEngine {
     // Cooldown calculation (Restored Slot 2 Skills + Multi-stage Slot 3 + 0.5s JM Air M1 + Prime Domain +30% M1 Speed)
     let cd = ab.cooldown;
     const inPrimeCrucible =
+      !isGunHavocM1 &&
       actor.fighterId === 'prime' &&
       room.activeDomain?.ownerId === actor.playerId &&
       room.activeDomain.fighterId === 'prime';
-    if (slot === 0 && actor.fighterId === 'jm' && actor.isFlying) {
+    if (!isGunHavocM1 && slot === 0 && actor.fighterId === 'jm' && actor.isFlying) {
       cd = 0.5;
     } else if (slot === 0 && inPrimeCrucible) {
       cd = ab.cooldown / PRIME_DOMAIN_CONFIG.m1SpeedMult;
-    } else if (slot === 0 && actor.fighterId === 'khen' && actor.frenzyInside) {
+    } else if (!isGunHavocM1 && slot === 0 && actor.fighterId === 'khen' && actor.frenzyInside) {
       cd = ab.cooldown * 0.85;
     }
 
@@ -3203,11 +3537,13 @@ export class GameRoomEngine {
     actor.lastOriginZ = actor.z;
     actor.lastCastSlot = slot;
 
+    const pal = resolveSkinVfxPalette(actor.fighterId, actor.skinId);
     if (isComboLink) {
       this.pushEvent(room, {
         kind: 'comboLink',
         attackerId: actor.playerId,
         fighterId: actor.fighterId,
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 1.15,
         z: actor.z,
@@ -3216,7 +3552,7 @@ export class GameRoomEngine {
         originZ: linkOriginZ,
         dirX: Math.sin(actor.rotY),
         dirZ: Math.cos(actor.rotY),
-        colorHex: spec.hex,
+        colorHex: pal.primaryHex,
         abilitySlot: slot,
         isComboLink: true,
         frenzyInside: actor.frenzyInside,
@@ -3254,102 +3590,133 @@ export class GameRoomEngine {
     }
 
     if (slot === 0) {
-      const isSingleHitRanged =
-        actor.fighterId === 'damen' ||
-        actor.fighterId === 'marjohn' ||
-        (actor.fighterId === 'jm' && actor.isFlying);
-
-      if (isSingleHitRanged) {
+      if (gunM1Spec) {
         actor.comboStep = 1;
+        actor.lastM1At = room.matchTime;
+        actor.m1Variant = 'light';
+        actor.pendingHoldHeavy = false;
+        actor.actionState = 'attack';
+        actor.actionDuration = gunM1Spec.duration;
+        actor.actionTimer = gunM1Spec.duration;
+        if (gunM1Spec.isMelee) {
+          actor.vx = castDirX * 4.8;
+          actor.vz = castDirZ * 4.8;
+        }
+        this.pushEvent(room, {
+          kind: 'cast',
+          attackerId: actor.playerId,
+          fighterId: actor.fighterId,
+          skinId: actor.skinId,
+          x: actor.x,
+          y: actor.y + 1.1,
+          z: actor.z,
+          dirX: castDirX,
+          dirZ: castDirZ,
+          colorHex: gunM1Spec.colorHex,
+          abilitySlot: 0,
+          comboStep: 1,
+          m1Variant: 'light',
+          frenzyInside: false,
+        });
       } else {
-        // Advance 4-hit M1 chain for JM Ground, Prime, Khen!
-        if (room.matchTime - actor.lastM1At <= 1.55) {
-          actor.comboStep = ((actor.comboStep % 4) + 1) as 1 | 2 | 3 | 4;
-        } else {
+        const isSingleHitRanged =
+          actor.fighterId === 'damen' ||
+          actor.fighterId === 'marjohn' ||
+          (actor.fighterId === 'jm' && actor.isFlying);
+
+        if (isSingleHitRanged) {
           actor.comboStep = 1;
-        }
-      }
-      actor.lastM1At = room.matchTime;
-
-      const is4thFinisher = !isSingleHitRanged && actor.comboStep === 4;
-      const is3rdBeam = actor.fighterId === 'jm' && !actor.isFlying && actor.comboStep === 3;
-      actor.m1Variant = is4thFinisher || (holdHeavy && actor.comboStep >= 3) ? 'heavy' : 'light';
-      actor.pendingHoldHeavy = is4thFinisher;
-
-      // Prime Juggernaut Armor passive during 4th-hit Ground Slam wind-up!
-      if (actor.fighterId === 'prime' && is4thFinisher) {
-        actor.superArmor = true;
-      }
-
-      const primeDomainM1 =
-        actor.fighterId === 'prime' &&
-        room.activeDomain?.ownerId === actor.playerId &&
-        room.activeDomain.fighterId === 'prime';
-      const baseDur =
-        actor.fighterId === 'jm' && actor.isFlying
-          ? 0.24
-          : is4thFinisher
-          ? 0.28
-          : is3rdBeam
-          ? 0.26
-          : ab.duration;
-      const dur = primeDomainM1 ? baseDur / PRIME_DOMAIN_CONFIG.m1SpeedMult : baseDur;
-
-      actor.actionState = 'attack';
-      actor.actionDuration = dur;
-      actor.actionTimer = dur;
-
-      if (!isSingleHitRanged) {
-        if (actor.fighterId === 'khen' && is4thFinisher) {
-          actor.vx = castDirX * 15.8;
-          actor.vz = castDirZ * 15.8;
-        } else if (actor.fighterId === 'jm' && is4thFinisher) {
-          actor.vx = castDirX * 16.5;
-          actor.vz = castDirZ * 16.5;
-        } else if (actor.fighterId === 'prime' && is4thFinisher) {
-          actor.vx = castDirX * 4.5;
-          actor.vz = castDirZ * 4.5;
-          actor.yVel = Math.max(actor.yVel, 3.6);
-          actor.grounded = false;
         } else {
-          actor.vx = castDirX * 5.2;
-          actor.vz = castDirZ * 5.2;
+          // Advance 4-hit M1 chain for JM Ground, Prime, Khen!
+          if (room.matchTime - actor.lastM1At <= 1.55) {
+            actor.comboStep = ((actor.comboStep % 4) + 1) as 1 | 2 | 3 | 4;
+          } else {
+            actor.comboStep = 1;
+          }
         }
-      }
+        actor.lastM1At = room.matchTime;
 
-      if (actor.fighterId === 'prime' && is4thFinisher) {
-        this.spawnTelegraph(
-          room,
-          actor,
-          'circle',
-          actor.x,
-          actor.y,
-          actor.z,
-          castDirX,
-          castDirZ,
-          3.8,
-          0,
-          0,
-          ab.windup + 0.08,
-          spec.hex
-        );
-      }
+        const is4thFinisher = !isSingleHitRanged && actor.comboStep === 4;
+        const is3rdBeam = actor.fighterId === 'jm' && !actor.isFlying && actor.comboStep === 3;
+        actor.m1Variant = is4thFinisher || (holdHeavy && actor.comboStep >= 3) ? 'heavy' : 'light';
+        actor.pendingHoldHeavy = is4thFinisher;
 
-      this.pushEvent(room, {
-        kind: 'cast',
-        attackerId: actor.playerId,
-        fighterId: actor.fighterId,
-        x: actor.x,
-        y: actor.y + 1.1,
-        z: actor.z,
-        dirX: castDirX,
-        dirZ: castDirZ,
-        colorHex: spec.hex,
-        abilitySlot: 0,
-        comboStep: actor.comboStep,
-        m1Variant: actor.m1Variant,
-        frenzyInside: actor.frenzyInside,
-      });
+        // Prime Juggernaut Armor passive during 4th-hit Ground Slam wind-up!
+        if (actor.fighterId === 'prime' && is4thFinisher) {
+          actor.superArmor = true;
+        }
+
+        const primeDomainM1 =
+          actor.fighterId === 'prime' &&
+          room.activeDomain?.ownerId === actor.playerId &&
+          room.activeDomain.fighterId === 'prime';
+        const baseDur =
+          actor.fighterId === 'jm' && actor.isFlying
+            ? 0.24
+            : is4thFinisher
+            ? 0.28
+            : is3rdBeam
+            ? 0.26
+            : ab.duration;
+        const dur = primeDomainM1 ? baseDur / PRIME_DOMAIN_CONFIG.m1SpeedMult : baseDur;
+
+        actor.actionState = 'attack';
+        actor.actionDuration = dur;
+        actor.actionTimer = dur;
+
+        if (!isSingleHitRanged) {
+          if (actor.fighterId === 'khen' && is4thFinisher) {
+            actor.vx = castDirX * 15.8;
+            actor.vz = castDirZ * 15.8;
+          } else if (actor.fighterId === 'jm' && is4thFinisher) {
+            actor.vx = castDirX * 16.5;
+            actor.vz = castDirZ * 16.5;
+          } else if (actor.fighterId === 'prime' && is4thFinisher) {
+            actor.vx = castDirX * 4.5;
+            actor.vz = castDirZ * 4.5;
+            actor.yVel = Math.max(actor.yVel, 3.6);
+            actor.grounded = false;
+          } else {
+            actor.vx = castDirX * 5.2;
+            actor.vz = castDirZ * 5.2;
+          }
+        }
+
+        if (actor.fighterId === 'prime' && is4thFinisher) {
+          this.spawnTelegraph(
+            room,
+            actor,
+            'circle',
+            actor.x,
+            actor.y,
+            actor.z,
+            castDirX,
+            castDirZ,
+            3.8,
+            0,
+            0,
+            ab.windup + 0.08,
+            pal.primaryHex
+          );
+        }
+
+        this.pushEvent(room, {
+          kind: 'cast',
+          attackerId: actor.playerId,
+          fighterId: actor.fighterId,
+          skinId: actor.skinId,
+          x: actor.x,
+          y: actor.y + 1.1,
+          z: actor.z,
+          dirX: castDirX,
+          dirZ: castDirZ,
+          colorHex: pal.primaryHex,
+          abilitySlot: 0,
+          comboStep: actor.comboStep,
+          m1Variant: actor.m1Variant,
+          frenzyInside: actor.frenzyInside,
+        });
+      }
     } else if (slot === 1) {
       actor.actionState = 'guard';
       actor.actionDuration = ab.duration;
@@ -3361,12 +3728,13 @@ export class GameRoomEngine {
         kind: 'cast',
         attackerId: actor.playerId,
         fighterId: actor.fighterId,
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 1.05,
         z: actor.z,
         dirX: castDirX,
         dirZ: castDirZ,
-        colorHex: spec.hex,
+        colorHex: pal.primaryHex,
         abilitySlot: 1,
         frenzyInside: actor.frenzyInside,
       });
@@ -3404,7 +3772,7 @@ export class GameRoomEngine {
           0,
           0,
           ab.windup,
-          spec.hex
+          pal.primaryHex
         );
       } else if (actor.fighterId === 'prime') {
         // Meteor Charge: blazing bull rush along line
@@ -3424,7 +3792,7 @@ export class GameRoomEngine {
           7.5,
           0,
           ab.windup,
-          spec.hex
+          pal.primaryHex
         );
       } else if (actor.fighterId === 'damen') {
         // Outlaw Roll: evasive roll with brief i-frames + Deadeye Fan Shot
@@ -3449,7 +3817,7 @@ export class GameRoomEngine {
           0,
           0,
           ab.windup,
-          spec.hex
+          pal.primaryHex
         );
       } else if (actor.fighterId === 'jm') {
         // Flash Step: golden blink corridor
@@ -3466,7 +3834,7 @@ export class GameRoomEngine {
           7.5,
           0,
           ab.windup,
-          spec.hex
+          pal.primaryHex
         );
       }
 
@@ -3474,6 +3842,7 @@ export class GameRoomEngine {
         kind: 'cast',
         attackerId: actor.playerId,
         fighterId: actor.fighterId,
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 1.0,
         z: actor.z,
@@ -3482,7 +3851,7 @@ export class GameRoomEngine {
         originZ: isComboLink ? linkOriginZ : undefined,
         dirX: castDirX,
         dirZ: castDirZ,
-        colorHex: spec.hex,
+        colorHex: pal.primaryHex,
         abilitySlot: 2,
         isComboLink,
         frenzyInside: actor.frenzyInside,
@@ -3511,7 +3880,7 @@ export class GameRoomEngine {
             0,
             0,
             ab.windup,
-            spec.hex
+            pal.primaryHex
           );
         } else {
           // Stage 1 Magma Uppercut step
@@ -3529,6 +3898,7 @@ export class GameRoomEngine {
         kind: 'cast',
         attackerId: actor.playerId,
         fighterId: actor.fighterId,
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 1.0,
         z: actor.z,
@@ -3537,7 +3907,7 @@ export class GameRoomEngine {
         originZ: isComboLink ? linkOriginZ : undefined,
         dirX: castDirX,
         dirZ: castDirZ,
-        colorHex: spec.hex,
+        colorHex: pal.primaryHex,
         abilitySlot: 3,
         isComboLink,
         frenzyInside: actor.frenzyInside,
@@ -3554,27 +3924,28 @@ export class GameRoomEngine {
       };
 
       if (actor.fighterId === 'marjohn') {
-        this.spawnTelegraph(room, actor, 'circle', aimPt.x, actor.y, aimPt.z, castDirX, castDirZ, 5.2, 0, 0, ab.windup, spec.hex);
+        this.spawnTelegraph(room, actor, 'circle', aimPt.x, actor.y, aimPt.z, castDirX, castDirZ, 5.2, 0, 0, ab.windup, pal.primaryHex);
       } else if (actor.fighterId === 'prime') {
-        this.spawnTelegraph(room, actor, 'circle', aimPt.x, actor.y, aimPt.z, castDirX, castDirZ, 4.5, 0, 0, ab.windup, spec.hex);
+        this.spawnTelegraph(room, actor, 'circle', aimPt.x, actor.y, aimPt.z, castDirX, castDirZ, 4.5, 0, 0, ab.windup, pal.primaryHex);
       } else if (actor.fighterId === 'damen') {
-        this.spawnTelegraph(room, actor, 'cone', actor.x, actor.y, actor.z, castDirX, castDirZ, 0, 14.5, 0.38, ab.windup, spec.hex);
+        this.spawnTelegraph(room, actor, 'cone', actor.x, actor.y, actor.z, castDirX, castDirZ, 0, 14.5, 0.38, ab.windup, pal.primaryHex);
       } else if (actor.fighterId === 'khen') {
-        this.spawnTelegraph(room, actor, 'line', actor.x, actor.y, actor.z, castDirX, castDirZ, 2.2, 9.5, 0, ab.windup, spec.hex);
+        this.spawnTelegraph(room, actor, 'line', actor.x, actor.y, actor.z, castDirX, castDirZ, 2.2, 9.5, 0, ab.windup, pal.primaryHex);
       } else if (actor.fighterId === 'jm') {
-        this.spawnTelegraph(room, actor, 'line', actor.x, actor.y, actor.z, castDirX, castDirZ, 2.3, 15.0, 0, ab.windup, spec.hex);
+        this.spawnTelegraph(room, actor, 'line', actor.x, actor.y, actor.z, castDirX, castDirZ, 2.3, 15.0, 0, ab.windup, pal.primaryHex);
       }
 
       this.pushEvent(room, {
         kind: 'cast',
         attackerId: actor.playerId,
         fighterId: actor.fighterId,
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 1.0,
         z: actor.z,
         dirX: castDirX,
         dirZ: castDirZ,
-        colorHex: spec.hex,
+        colorHex: pal.primaryHex,
         abilitySlot: 4,
         frenzyInside: actor.frenzyInside,
         counterFlow: actor.counterFlowActive,
@@ -3583,12 +3954,13 @@ export class GameRoomEngine {
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: actor.fighterId,
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 0.15,
         z: actor.z,
         dirX: castDirX,
         dirZ: castDirZ,
-        colorHex: spec.hex,
+        colorHex: pal.primaryHex,
         abilitySlot: 4,
         callout: `${ab.name.toUpperCase()} — DODGE OR CLASH!`,
       });
@@ -3628,18 +4000,19 @@ export class GameRoomEngine {
         0,
         0,
         ab.windup,
-        0xfacc15
+        pal.primaryHex
       );
       this.pushEvent(room, {
         kind: 'fireballCharge',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 2.2,
         z: actor.z,
         dirX: castDirX,
         dirZ: castDirZ,
-        colorHex: 0xfacc15,
+        colorHex: pal.primaryHex,
         abilitySlot: 5,
         callout: 'SOLAR METEOR CHARGING!',
       });
@@ -3682,7 +4055,7 @@ export class GameRoomEngine {
           0,
           0,
           ab.windup,
-          0xfde047
+          pal.coreHex
         );
         this.pushEvent(room, {
           kind: 'fireballCharge',
@@ -3694,7 +4067,7 @@ export class GameRoomEngine {
           z: actor.z,
           dirX: castDirX,
           dirZ: castDirZ,
-          colorHex: 0xfde047,
+          colorHex: pal.coreHex,
           abilitySlot: 7,
           callout: 'CELESTIAL JUDGEMENT!',
         });
@@ -3716,7 +4089,7 @@ export class GameRoomEngine {
             0,
             0,
             ab.windup,
-            spec.hex
+            pal.primaryHex
           );
         }
         this.pushEvent(room, {
@@ -3729,7 +4102,7 @@ export class GameRoomEngine {
           z: actor.z,
           dirX: castDirX,
           dirZ: castDirZ,
-          colorHex: spec.hex,
+          colorHex: pal.primaryHex,
           abilitySlot: 7,
           callout: `${ab.name.toUpperCase()}!`,
         });
@@ -3757,6 +4130,7 @@ export class GameRoomEngine {
     b.rotY = Math.atan2(-nx, -nz);
 
     [a, b].forEach((act) => {
+      this.clearActorEmote(act);
       this.clearActorTelegraph(room, act);
       act.vx = 0;
       act.vz = 0;
@@ -3861,12 +4235,13 @@ export class GameRoomEngine {
       attackerId: winner.playerId,
       targetId: loser.playerId,
       fighterId: winner.fighterId,
+      skinId: winner.skinId,
       x: clash.x,
       y: clash.y,
       z: clash.z,
       dirX: nx,
       dirZ: nz,
-      colorHex: FIGHTER_BY_ID[winner.fighterId].hex,
+      colorHex: resolveSkinVfxPalette(winner.fighterId, winner.skinId).primaryHex,
       damage: dmg,
       isCrit: true,
       hitStopMs: 110,
@@ -4018,12 +4393,14 @@ export class GameRoomEngine {
   private executeAbilityImpact(room: RoomInstance, actor: InternalActor): void {
     if (actor.abilitySlot === null) return;
     const spec = FIGHTER_BY_ID[actor.fighterId];
+    const pal = resolveSkinVfxPalette(actor.fighterId, actor.skinId);
     const slot = actor.abilitySlot;
     const fxPre = Math.sin(actor.rotY);
     const fzPre = Math.cos(actor.rotY);
 
     // JM Domain Edge Bounce Empower: next M1 or skill fires an extra golden crescent wave!
     if (
+      !isGunHavocMode(room.gameMode) &&
       actor.fighterId === 'jm' &&
       actor.empoweredM1Ready &&
       (slot === 0 || slot === 2 || slot === 3 || slot === 4 || slot === 6)
@@ -4033,13 +4410,14 @@ export class GameRoomEngine {
         kind: 'crescentSlash',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: actor.x + fxPre * 0.9,
         y: actor.y + 1.1,
         z: actor.z + fzPre * 0.9,
         dirX: fxPre,
         dirZ: fzPre,
         radius: 2.3,
-        colorHex: 0xfacc15,
+        colorHex: pal.primaryHex,
         abilitySlot: slot,
       });
       room.projectiles.push({
@@ -4054,7 +4432,7 @@ export class GameRoomEngine {
         vx: fxPre * 26.0,
         vz: fzPre * 26.0,
         rotY: actor.rotY,
-        colorHex: 0xfacc15,
+        colorHex: pal.primaryHex,
         originX: actor.x,
         originY: actor.y + 1.15,
         originZ: actor.z,
@@ -4069,7 +4447,7 @@ export class GameRoomEngine {
       });
     }
 
-    if (actor.awakened && (slot === 0 || slot === 2 || slot === 3 || slot === 4 || slot === 6)) {
+    if (!isGunHavocMode(room.gameMode) && actor.awakened && (slot === 0 || slot === 2 || slot === 3 || slot === 4 || slot === 6)) {
       executeAwakenedAbilityImpact(room, actor, slot as 0 | 2 | 3 | 4 | 6, this.getAwakeningHelpers());
       enforceDomainBarriers(room);
       return;
@@ -4101,6 +4479,7 @@ export class GameRoomEngine {
         id: makeId('proj'),
         ownerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         kind: 'solarFireball',
         x: actor.x,
         y: startY,
@@ -4109,7 +4488,7 @@ export class GameRoomEngine {
         vy: dy / flightTime,
         vz: dz / flightTime,
         rotY: rotAim,
-        colorHex: 0xfacc15,
+        colorHex: pal.primaryHex,
         originX: actor.x,
         originY: startY,
         originZ: actor.z,
@@ -4129,12 +4508,13 @@ export class GameRoomEngine {
         kind: 'fireballLaunch',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: actor.x,
         y: startY,
         z: actor.z,
         dirX: fx,
         dirZ: fz,
-        colorHex: 0xfacc15,
+        colorHex: pal.primaryHex,
         abilitySlot: 5,
         callout: 'SOLAR METEOR!',
       });
@@ -4156,6 +4536,7 @@ export class GameRoomEngine {
           id: makeId('turret'),
           ownerId: actor.playerId,
           fighterId: 'marjohn',
+          skinId: actor.skinId,
           kind: 'storm_tornado',
           x: safeAim.x,
           y: Math.max(aimGroundY, aimSupportY),
@@ -4175,7 +4556,7 @@ export class GameRoomEngine {
           y: Math.max(aimGroundY, aimSupportY) + 0.35,
           z: safeAim.z,
           radius: 3.2,
-          colorHex: 0x38bdf8,
+          colorHex: pal.primaryHex,
           abilitySlot: 7,
           callout: 'STORM TORNADO TURRET!',
         });
@@ -4184,11 +4565,11 @@ export class GameRoomEngine {
           const d = Math.hypot(t.x - safeAim.x, t.z - safeAim.z);
           if (d <= 3.2) {
             const calc = this.computeDynamicDamage(actor, t, ab.damage, 7);
-            this.applyHit(room, actor, t, calc.dmg, ab.staggerDamage, ab.knockback, d > 0.05 ? (t.x - safeAim.x) / d : fx, d > 0.05 ? (t.z - safeAim.z) / d : fz, 0x38bdf8, true);
+            this.applyHit(room, actor, t, calc.dmg, ab.staggerDamage, ab.knockback, d > 0.05 ? (t.x - safeAim.x) / d : fx, d > 0.05 ? (t.z - safeAim.z) / d : fz, pal.primaryHex, true);
           }
         }
-        this.damageAbyssalClonesInArea(room, actor, safeAim.x, safeAim.z, 3.2, ab.damage, 0x38bdf8);
-        this.damageZombiesInArea(room, actor, safeAim.x, safeAim.z, 3.2, ab.damage, 0x38bdf8);
+        this.damageAbyssalClonesInArea(room, actor, safeAim.x, safeAim.z, 3.2, ab.damage, pal.primaryHex);
+        this.damageZombiesInArea(room, actor, safeAim.x, safeAim.z, 3.2, ab.damage, pal.primaryHex);
         actor.landedCurrentAction = true;
         return;
       }
@@ -4198,7 +4579,7 @@ export class GameRoomEngine {
         const slamX = actor.x + fx * 1.1;
         const slamZ = actor.z + fz * 1.1;
         const slamY = getMapTerrainHeight(room.mapId, slamX, slamZ);
-        this.damageObstaclesInArea(room, slamX, slamZ, 4.6, 35, 0xf43f5e);
+        this.damageObstaclesInArea(room, slamX, slamZ, 4.6, 35, pal.primaryHex);
         this.pushEvent(room, {
           kind: 'asuraSlam',
           attackerId: actor.playerId,
@@ -4208,7 +4589,7 @@ export class GameRoomEngine {
           y: slamY + 0.25,
           z: slamZ,
           radius: 4.6,
-          colorHex: 0xf43f5e,
+          colorHex: pal.primaryHex,
           abilitySlot: 7,
           hitStopMs: 35,
           callout: 'ASURA SEISMIC SLAMS!',
@@ -4218,11 +4599,11 @@ export class GameRoomEngine {
           const d = Math.hypot(t.x - slamX, t.z - slamZ);
           if (d <= 4.6) {
             const calc = this.computeDynamicDamage(actor, t, 12, 7);
-            this.applyHit(room, actor, t, calc.dmg, 20, 7.5, d > 0.05 ? (t.x - slamX) / d : fx, d > 0.05 ? (t.z - slamZ) / d : fz, 0xf43f5e, true);
+            this.applyHit(room, actor, t, calc.dmg, 20, 7.5, d > 0.05 ? (t.x - slamX) / d : fx, d > 0.05 ? (t.z - slamZ) / d : fz, pal.primaryHex, true);
           }
         }
-        this.damageAbyssalClonesInArea(room, actor, slamX, slamZ, 4.6, 12, 0xf43f5e);
-        this.damageZombiesInArea(room, actor, slamX, slamZ, 4.6, 12, 0xf43f5e);
+        this.damageAbyssalClonesInArea(room, actor, slamX, slamZ, 4.6, 12, pal.primaryHex);
+        this.damageZombiesInArea(room, actor, slamX, slamZ, 4.6, 12, pal.primaryHex);
         actor.channelKind = 'prime_asura_slams';
         actor.channelDuration = 0.72;
         actor.channelTimer = 0.72;
@@ -4235,7 +4616,6 @@ export class GameRoomEngine {
       }
 
       if (actor.fighterId === 'damen') {
-        const isAscDamen = actor.skinId === 'ascended';
         room.turrets = room.turrets.filter((t) => !(t.ownerId === actor.playerId && t.kind === 'solar_gun'));
         for (let i = 0; i < 3; i++) {
           const ang = actor.rotY + (i - 1) * ((Math.PI * 2) / 3);
@@ -4265,9 +4645,9 @@ export class GameRoomEngine {
           y: actor.y + 2.18,
           z: actor.z,
           radius: 2.2,
-          colorHex: isAscDamen ? 0x18181b : 0xfacc15,
+          colorHex: pal.isDarkCore ? pal.secondaryHex : pal.primaryHex,
           abilitySlot: 7,
-          callout: isAscDamen ? 'OBSIDIAN HALO GUNS!' : 'SOLAR HALO GUNS!',
+          callout: pal.isDarkCore ? 'OBSIDIAN HALO GUNS!' : 'SOLAR HALO GUNS!',
         });
         actor.landedCurrentAction = true;
         return;
@@ -4280,6 +4660,7 @@ export class GameRoomEngine {
         room.abyssalClones.push({
           id: makeId('aclone'),
           ownerId: actor.playerId,
+          skinId: actor.skinId,
           name: `${actor.name} Clone`,
           hp: cloneMaxHp,
           maxHp: cloneMaxHp,
@@ -4304,7 +4685,7 @@ export class GameRoomEngine {
           y: cloneY + 1.0,
           z: safeAim.z,
           radius: 2.4,
-          colorHex: 0xa855f7,
+          colorHex: pal.primaryHex,
           abilitySlot: 7,
           callout: 'ABYSSAL CLONE SUMMONED!',
         });
@@ -4321,6 +4702,7 @@ export class GameRoomEngine {
         room.judgementSpears.push({
           id: makeId('spear'),
           ownerId: actor.playerId,
+          skinId: actor.skinId,
           x: detX,
           y: detY,
           z: detZ,
@@ -4332,7 +4714,7 @@ export class GameRoomEngine {
           nextWaveAt: 1.05,
           hitThisWave: new Set(),
         });
-        this.damageObstaclesInArea(room, detX, detZ, 4.5, 50, 0xfde047);
+        this.damageObstaclesInArea(room, detX, detZ, 4.5, 50, pal.coreHex);
         this.pushEvent(room, {
           kind: 'fireballImpact',
           attackerId: actor.playerId,
@@ -4345,7 +4727,7 @@ export class GameRoomEngine {
           originY: actor.y + 1.8,
           originZ: actor.z,
           radius: 4.5,
-          colorHex: 0xfde047,
+          colorHex: pal.coreHex,
           hitStopMs: 95,
           abilitySlot: 7,
           callout: 'CELESTIAL JUDGEMENT SPEAR!',
@@ -4359,7 +4741,7 @@ export class GameRoomEngine {
           y: detY + 0.25,
           z: detZ,
           radius: 5.0,
-          colorHex: 0x38bdf8,
+          colorHex: pal.secondaryHex,
           abilitySlot: 7,
         });
         for (const t of room.actors) {
@@ -4367,18 +4749,18 @@ export class GameRoomEngine {
           const d = Math.hypot(t.x - detX, t.z - detZ);
           if (d <= 4.5) {
             const calc = this.computeDynamicDamage(actor, t, ab.damage, 7);
-            this.applyHit(room, actor, t, calc.dmg, ab.staggerDamage + calc.staggerBonus, ab.knockback, d > 0.05 ? (t.x - detX) / d : fx, d > 0.05 ? (t.z - detZ) / d : fz, 0xfde047, true, false, true, true, calc.isBackstab);
+            this.applyHit(room, actor, t, calc.dmg, ab.staggerDamage + calc.staggerBonus, ab.knockback, d > 0.05 ? (t.x - detX) / d : fx, d > 0.05 ? (t.z - detZ) / d : fz, pal.coreHex, true, false, true, true, calc.isBackstab);
           }
         }
-        this.damageAbyssalClonesInArea(room, actor, detX, detZ, 4.5, ab.damage, 0xfde047);
-        this.damageZombiesInArea(room, actor, detX, detZ, 4.5, ab.damage, 0xfde047);
+        this.damageAbyssalClonesInArea(room, actor, detX, detZ, 4.5, ab.damage, pal.coreHex);
+        this.damageZombiesInArea(room, actor, detX, detZ, 4.5, ab.damage, pal.coreHex);
         actor.landedCurrentAction = true;
         return;
       }
     }
 
     // Check melee-to-melee Clash between two simultaneous melee attackers!
-    if ((slot === 0 || slot === 3) && actor.fighterId !== 'damen' && actor.clashCooldown <= 0 && !room.activeClash) {
+    if (!isGunHavocMode(room.gameMode) && (slot === 0 || slot === 3) && actor.fighterId !== 'damen' && actor.clashCooldown <= 0 && !room.activeClash) {
       const clashingOther = room.actors.find(
         (other) =>
           other.playerId !== actor.playerId &&
@@ -4411,17 +4793,18 @@ export class GameRoomEngine {
         actor.z = r > arenaRadius ? (safe.z / r) * arenaRadius : safe.z;
         enforceDomainBarrierForActor(room, actor);
         actor.yVel = Math.min(0, actor.yVel);
-        this.damageObstaclesInArea(room, actor.x, actor.z, 4.1, ab.damage * 1.4, spec.hex);
+        this.damageObstaclesInArea(room, actor.x, actor.z, 4.1, ab.damage * 1.4, pal.primaryHex);
         this.pushEvent(room, {
           kind: 'shockwave',
           attackerId: actor.playerId,
           fighterId: 'marjohn',
+          skinId: actor.skinId,
           x: actor.x,
           y: actor.y + 0.15,
           z: actor.z,
           dirX: fx,
           dirZ: fz,
-          colorHex: spec.hex,
+          colorHex: pal.primaryHex,
           abilitySlot: 2,
           isComboLink: actor.pendingComboLink,
         });
@@ -4435,7 +4818,7 @@ export class GameRoomEngine {
             const dirX = dist > 0.05 ? dx / dist : fx;
             const dirZ = dist > 0.05 ? dz / dist : fz;
             const calc = this.computeDynamicDamage(actor, target, ab.damage, 2);
-            if (this.applyHit(room, actor, target, calc.dmg, ab.staggerDamage + calc.staggerBonus, ab.knockback, dirX, dirZ, spec.hex, true, false, false, calc.isCrit, calc.isBackstab)) {
+            if (this.applyHit(room, actor, target, calc.dmg, ab.staggerDamage + calc.staggerBonus, ab.knockback, dirX, dirZ, pal.primaryHex, true, false, false, calc.isCrit, calc.isBackstab)) {
               actor.landedCurrentAction = true;
               target.yVel = Math.max(target.yVel, 6.4);
               target.grounded = false;
@@ -4449,17 +4832,18 @@ export class GameRoomEngine {
         // Meteor Charge: armored bull rush smash along lane!
         const originX = actor.x - fx * 1.4;
         const originZ = actor.z - fz * 1.4;
-        this.damageObstaclesInArea(room, actor.x + fx * 2.0, actor.z + fz * 2.0, 3.6, ab.damage * 1.6, spec.hex);
+        this.damageObstaclesInArea(room, actor.x + fx * 2.0, actor.z + fz * 2.0, 3.6, ab.damage * 1.6, pal.primaryHex);
         this.pushEvent(room, {
           kind: 'shockwave',
           attackerId: actor.playerId,
           fighterId: 'prime',
+          skinId: actor.skinId,
           x: actor.x,
           y: actor.y + 0.25,
           z: actor.z,
           dirX: fx,
           dirZ: fz,
-          colorHex: spec.hex,
+          colorHex: pal.primaryHex,
           abilitySlot: 2,
           isComboLink: actor.pendingComboLink,
         });
@@ -4476,10 +4860,11 @@ export class GameRoomEngine {
             kind: 'trapTrigger',
             attackerId: actor.playerId,
             fighterId: 'prime',
+            skinId: actor.skinId,
             x: fissure.x,
             y: fissure.y + 0.35,
             z: fissure.z,
-            colorHex: 0xfb923c,
+            colorHex: pal.secondaryHex,
             abilitySlot: 2,
           });
         }
@@ -4492,7 +4877,7 @@ export class GameRoomEngine {
           const perp = Math.abs(dx * -fz + dz * fx);
           if (along >= -0.4 && along <= 6.6 && perp <= 2.4) {
             const calc = this.computeDynamicDamage(actor, target, ab.damage + (fissure ? 6 : 0), 2);
-            if (this.applyHit(room, actor, target, calc.dmg, ab.staggerDamage + calc.staggerBonus, ab.knockback, fx, fz, spec.hex, true, false, false, calc.isCrit, calc.isBackstab)) {
+            if (this.applyHit(room, actor, target, calc.dmg, ab.staggerDamage + calc.staggerBonus, ab.knockback, fx, fz, pal.primaryHex, true, false, false, calc.isCrit, calc.isBackstab)) {
               actor.landedCurrentAction = true;
             }
           }
@@ -4504,9 +4889,8 @@ export class GameRoomEngine {
         // Outlaw Roll -> Deadeye Fan Shot (3-shot burst with volley scaling)
         actor.empoweredM1Ready = true;
         const volleyHitCounts = new Map<string, number>();
-        const isAscDamen = actor.skinId === 'ascended';
-        const damenColor = isAscDamen ? 0x18181b : 0xfef08a;
-        const damenAccent = isAscDamen ? 0x09090b : 0xfacc15;
+        const damenColor = pal.isDarkCore ? pal.secondaryHex : pal.coreHex;
+        const damenAccent = pal.primaryHex;
         const inDamenDomain =
           room.activeDomain?.ownerId === actor.playerId && room.activeDomain.fighterId === 'damen';
         for (const spread of [-0.16, 0, 0.16]) {
@@ -4566,17 +4950,18 @@ export class GameRoomEngine {
         const originX = actor.x;
         const originY = actor.y;
         const originZ = actor.z;
-        this.spawnZone(room, actor, 'voidDecoy', originX, originY, originZ, 1.75, 2.8, spec.hex);
+        this.spawnZone(room, actor, 'voidDecoy', originX, originY, originZ, 1.75, 2.8, pal.primaryHex);
         const safe = resolveObstacleCollisions(room.mapId, aimDest.x, actor.y, aimDest.z, 0.48, room.obstacles);
         const r = Math.hypot(safe.x, safe.z);
         actor.x = r > arenaRadius ? (safe.x / r) * arenaRadius : safe.x;
         actor.z = r > arenaRadius ? (safe.z / r) * arenaRadius : safe.z;
         actor.iframeTimer = Math.max(actor.iframeTimer, 0.22);
-        this.damageObstaclesInArea(room, actor.x, actor.z, 3.6, ab.damage * 1.3, spec.hex);
+        this.damageObstaclesInArea(room, actor.x, actor.z, 3.6, ab.damage * 1.3, pal.primaryHex);
         this.pushEvent(room, {
           kind: 'shockwave',
           attackerId: actor.playerId,
           fighterId: 'khen',
+          skinId: actor.skinId,
           x: actor.x,
           y: actor.y + 0.9,
           z: actor.z,
@@ -4585,7 +4970,7 @@ export class GameRoomEngine {
           originZ,
           dirX: fx,
           dirZ: fz,
-          colorHex: spec.hex,
+          colorHex: pal.primaryHex,
           abilitySlot: 2,
           isComboLink: true,
         });
@@ -4596,7 +4981,7 @@ export class GameRoomEngine {
           const dist = Math.hypot(dx, dz);
           if (dist <= 3.3 && Math.abs(target.y - actor.y) <= 2.4) {
             const calc = this.computeDynamicDamage(actor, target, ab.damage, 2);
-            if (this.applyHit(room, actor, target, calc.dmg, ab.staggerDamage + calc.staggerBonus, ab.knockback, dist > 0.05 ? dx / dist : fx, dist > 0.05 ? dz / dist : fz, spec.hex, true, false, false, calc.isCrit, calc.isBackstab)) {
+            if (this.applyHit(room, actor, target, calc.dmg, ab.staggerDamage + calc.staggerBonus, ab.knockback, dist > 0.05 ? dx / dist : fx, dist > 0.05 ? dz / dist : fz, pal.primaryHex, true, false, false, calc.isCrit, calc.isBackstab)) {
               actor.landedCurrentAction = true;
             }
           }
@@ -4616,11 +5001,12 @@ export class GameRoomEngine {
         if (actor.isFlying && actor.pendingAimX !== null) {
           actor.y = Math.max(getObstacleSupportY(room.mapId, actor.x, actor.y, actor.z, 0.42, room.obstacles) + 0.2, actor.y * 0.4);
         }
-        this.damageObstaclesInArea(room, actor.x, actor.z, 3.6, ab.damage * 1.35, spec.hex);
+        this.damageObstaclesInArea(room, actor.x, actor.z, 3.6, ab.damage * 1.35, pal.primaryHex);
         this.pushEvent(room, {
           kind: 'dash',
           attackerId: actor.playerId,
           fighterId: 'jm',
+          skinId: actor.skinId,
           x: actor.x,
           y: actor.y + 0.9,
           z: actor.z,
@@ -4629,13 +5015,14 @@ export class GameRoomEngine {
           originZ,
           dirX: fx,
           dirZ: fz,
-          colorHex: spec.hex,
+          colorHex: pal.primaryHex,
           abilitySlot: 2,
         });
         this.pushEvent(room, {
           kind: 'craterSlam',
           attackerId: actor.playerId,
           fighterId: 'jm',
+          skinId: actor.skinId,
           x: actor.x + fx * 0.7,
           y: actor.y + 0.3,
           z: actor.z + fz * 0.7,
@@ -4645,7 +5032,7 @@ export class GameRoomEngine {
           dirX: fx,
           dirZ: fz,
           radius: 3.4,
-          colorHex: spec.hex,
+          colorHex: pal.primaryHex,
           abilitySlot: 2,
           isComboLink: true,
           callout: 'FLASH STEP!',
@@ -4664,7 +5051,7 @@ export class GameRoomEngine {
           const perp = Math.abs(dx * -sDirZ + dz * sDirX);
           if (along >= -0.8 && along <= segLen + 1.8 && perp <= 2.35 && Math.abs(target.y - actor.y) <= 4.5) {
             const calc = this.computeDynamicDamage(actor, target, ab.damage, 2);
-            if (this.applyHit(room, actor, target, calc.dmg, ab.staggerDamage + calc.staggerBonus, 0.6, sDirX, sDirZ, spec.hex, true, false, false, calc.isCrit, calc.isBackstab)) {
+            if (this.applyHit(room, actor, target, calc.dmg, ab.staggerDamage + calc.staggerBonus, 0.6, sDirX, sDirZ, pal.primaryHex, true, false, false, calc.isCrit, calc.isBackstab)) {
               actor.landedCurrentAction = true;
               target.vx = 0;
               target.vz = 0;
@@ -4690,6 +5077,153 @@ export class GameRoomEngine {
       }
     }
 
+    // GUN SUPPLY HAVOC M1 (Knife Melee & Looted Firearms)
+    if (slot === 0 && isGunHavocMode(room.gameMode)) {
+      const gunSpec = getGunWeaponSpec(actor.gunId);
+      if (gunSpec.isMelee || !gunSpec.projKind || (actor.gunAmmo ?? 0) <= 0) {
+        // Revert to knife if gun ammo depleted
+        if (!gunSpec.isMelee && (actor.gunAmmo ?? 0) <= 0) {
+          actor.gunId = 'knife';
+          actor.gunAmmo = 0;
+          actor.gunMaxAmmo = 0;
+        }
+        const knifeSpec = GUN_WEAPONS.knife;
+        this.pushEvent(room, {
+          kind: 'crescentSlash',
+          attackerId: actor.playerId,
+          fighterId: actor.fighterId,
+          skinId: actor.skinId,
+          x: actor.x + fx * 0.95,
+          y: actor.y + 1.05,
+          z: actor.z + fz * 0.95,
+          dirX: fx,
+          dirZ: fz,
+          radius: 1.75,
+          colorHex: knifeSpec.colorHex,
+          abilitySlot: 0,
+          comboStep: 1,
+        });
+        for (const target of room.actors) {
+          if (target.playerId === actor.playerId || target.isKO) continue;
+          if (this.isTargetInvulnerablePeacefulNpc(room, target)) continue;
+          if (areActorsAllied(actor, target, room.gameMode)) continue;
+          if (Math.abs(target.y - actor.y) > 2.3) continue;
+          const dx = target.x - actor.x;
+          const dz = target.z - actor.z;
+          const d = Math.hypot(dx, dz);
+          if (d <= knifeSpec.range) {
+            const nx = d > 0.05 ? dx / d : fx;
+            const nz = d > 0.05 ? dz / d : fz;
+            const dot = nx * fx + nz * fz;
+            if (dot >= 0.05 || d <= 1.25) {
+              const calc = this.computeDynamicDamage(actor, target, knifeSpec.damage, 0);
+              if (
+                this.applyHit(
+                  room,
+                  actor,
+                  target,
+                  calc.dmg,
+                  knifeSpec.staggerDamage + calc.staggerBonus,
+                  knifeSpec.knockback,
+                  nx,
+                  nz,
+                  knifeSpec.colorHex,
+                  false,
+                  false,
+                  false,
+                  calc.isCrit,
+                  calc.isBackstab
+                )
+              ) {
+                actor.landedCurrentAction = true;
+              }
+            }
+          }
+        }
+        return;
+      }
+
+      // Armed Firearm Shot!
+      actor.gunAmmo = Math.max(0, (actor.gunAmmo ?? 1) - 1);
+      let aimDirX = fx;
+      let aimDirZ = fz;
+      if (actor.pendingAimX !== null && actor.pendingAimZ !== null) {
+        const ax = actor.pendingAimX - actor.x;
+        const az = actor.pendingAimZ - actor.z;
+        const len = Math.hypot(ax, az);
+        if (len > 0.15) {
+          aimDirX = ax / len;
+          aimDirZ = az / len;
+          actor.rotY = Math.atan2(aimDirX, aimDirZ);
+        }
+      }
+      const baseYaw = Math.atan2(aimDirX, aimDirZ);
+      const pelletCount = Math.max(1, gunSpec.pellets);
+      for (let i = 0; i < pelletCount; i++) {
+        const spreadOffset =
+          pelletCount > 1
+            ? ((i / (pelletCount - 1)) - 0.5) * 2 * gunSpec.spreadRad
+            : (Math.random() - 0.5) * gunSpec.spreadRad;
+        const shotYaw = baseYaw + spreadOffset;
+        const sx = Math.sin(shotYaw);
+        const sz = Math.cos(shotYaw);
+        const startX = actor.x + sx * 0.92;
+        const startY = actor.y + 1.16;
+        const startZ = actor.z + sz * 0.92;
+        room.projectiles.push({
+          id: makeId('proj'),
+          ownerId: actor.playerId,
+          fighterId: actor.fighterId,
+          skinId: actor.skinId,
+          kind: gunSpec.projKind,
+          x: startX,
+          y: startY,
+          z: startZ,
+          vx: sx * gunSpec.projSpeed,
+          vz: sz * gunSpec.projSpeed,
+          rotY: shotYaw,
+          colorHex: gunSpec.colorHex,
+          originX: actor.x,
+          originY: startY,
+          originZ: actor.z,
+          isOverdrive: gunSpec.tier === 3,
+          pierceObstacles: gunSpec.pierceObstacles,
+          age: 0,
+          maxAge: Number((gunSpec.projRange / Math.max(1, gunSpec.projSpeed) + 0.18).toFixed(2)),
+          maxRange: gunSpec.projRange,
+          damage: gunSpec.damage,
+          staggerDamage: gunSpec.staggerDamage,
+          knockback: gunSpec.knockback,
+          hitIds: new Set(),
+        });
+      }
+      this.pushEvent(room, {
+        kind: gunSpec.id === 'sniper' ? 'sniperShot' : 'gunShot',
+        attackerId: actor.playerId,
+        fighterId: actor.fighterId,
+        skinId: actor.skinId,
+        x: actor.x + aimDirX * 1.0,
+        y: actor.y + 1.18,
+        z: actor.z + aimDirZ * 1.0,
+        originX: actor.x,
+        originY: actor.y + 1.18,
+        originZ: actor.z,
+        dirX: aimDirX,
+        dirZ: aimDirZ,
+        radius: gunSpec.id === 'sniper' ? 2.4 : 1.0,
+        colorHex: gunSpec.colorHex,
+        hitStopMs: gunSpec.id === 'sniper' ? 85 : 0,
+        callout: gunSpec.id === 'sniper' ? 'ONE-SHOT SNIPER!' : undefined,
+      });
+      if (actor.gunAmmo <= 0) {
+        actor.gunId = 'knife';
+        actor.gunAmmo = 0;
+        actor.gunMaxAmmo = 0;
+      }
+      actor.landedCurrentAction = true;
+      return;
+    }
+
     // SIGNATURE M1 PATTERNS (slot === 0)
     if (slot === 0) {
       // 1. MARJOHN: Ranged Wind-Blade / Tornado Poke (buffed velocity & scaling)
@@ -4706,7 +5240,7 @@ export class GameRoomEngine {
           vx: fx * 17.5,
           vz: fz * 17.5,
           rotY: actor.rotY,
-          colorHex: spec.hex,
+          colorHex: pal.primaryHex,
           originX: actor.x,
           originY: actor.y + 0.95,
           originZ: actor.z,
@@ -4727,7 +5261,6 @@ export class GameRoomEngine {
       if (actor.fighterId === 'damen') {
         const isDeadeye = Boolean(actor.empoweredM1Ready);
         if (isDeadeye) actor.empoweredM1Ready = false;
-        const isAscDamen = actor.skinId === 'ascended';
         const inDamenDomain =
           room.activeDomain?.ownerId === actor.playerId && room.activeDomain.fighterId === 'damen';
         room.projectiles.push({
@@ -4742,7 +5275,7 @@ export class GameRoomEngine {
           vx: fx * (isDeadeye ? 21.5 : 18.5),
           vz: fz * (isDeadeye ? 21.5 : 18.5),
           rotY: actor.rotY,
-          colorHex: isAscDamen ? 0x18181b : inDamenDomain || isDeadeye ? 0xfef08a : spec.hex,
+          colorHex: pal.isDarkCore ? pal.secondaryHex : inDamenDomain || isDeadeye ? pal.coreHex : pal.primaryHex,
           originX: actor.x,
           originY: actor.y + 1.15,
           originZ: actor.z,
@@ -4809,7 +5342,7 @@ export class GameRoomEngine {
           vy: dirY * boltSpeed,
           vz: dirZ * boltSpeed,
           rotY: actor.rotY,
-          colorHex: 0xfacc15,
+          colorHex: pal.primaryHex,
           originX: actor.x,
           originY: actor.y + 1.15,
           originZ: actor.z,
@@ -4832,13 +5365,14 @@ export class GameRoomEngine {
           kind: 'crescentSlash',
           attackerId: actor.playerId,
           fighterId: 'jm',
+          skinId: actor.skinId,
           x: actor.x + fx * 0.85,
           y: actor.y + 1.05,
           z: actor.z + fz * 0.85,
           dirX: fx,
           dirZ: fz,
           radius: 2.0,
-          colorHex: 0x38bdf8,
+          colorHex: pal.secondaryHex,
           abilitySlot: 0,
           comboStep: 3,
         });
@@ -4854,7 +5388,7 @@ export class GameRoomEngine {
           vx: fx * 20.0,
           vz: fz * 20.0,
           rotY: actor.rotY,
-          colorHex: 0xfacc15,
+          colorHex: pal.primaryHex,
           originX: actor.x,
           originY: actor.y + 1.15,
           originZ: actor.z,
@@ -4871,12 +5405,13 @@ export class GameRoomEngine {
           kind: 'beam',
           attackerId: actor.playerId,
           fighterId: 'jm',
+          skinId: actor.skinId,
           x: actor.x + fx * 0.9,
           y: actor.y + 1.15,
           z: actor.z + fz * 0.9,
           dirX: fx,
           dirZ: fz,
-          colorHex: 0xfacc15,
+          colorHex: pal.primaryHex,
           abilitySlot: 0,
           comboStep: 3,
         });
@@ -4887,18 +5422,19 @@ export class GameRoomEngine {
       // 5. PRIME 4th Hit: Armored AoE Ground Slam shockwave ring around him!
       if (actor.fighterId === 'prime' && actor.comboStep === 4) {
         actor.superArmor = Boolean(actor.primeDomainBuff);
-        this.damageObstaclesInArea(room, actor.x, actor.z, 4.2, 26, spec.hex);
+        this.damageObstaclesInArea(room, actor.x, actor.z, 4.2, 26, pal.primaryHex);
         this.pushEvent(room, {
           kind: 'shockwave',
           attackerId: actor.playerId,
           fighterId: 'prime',
+          skinId: actor.skinId,
           x: actor.x,
           y: actor.y + 0.14,
           z: actor.z,
           dirX: fx,
           dirZ: fz,
           radius: actor.primeDomainBuff ? 4.8 : 4.1,
-          colorHex: actor.primeDomainBuff ? 0xf97316 : spec.hex,
+          colorHex: actor.primeDomainBuff ? pal.secondaryHex : pal.primaryHex,
           abilitySlot: 0,
           comboStep: 4,
           m1Variant: 'heavy',
@@ -4914,24 +5450,25 @@ export class GameRoomEngine {
             const dirX = dist > 0.05 ? dx / dist : fx;
             const dirZ = dist > 0.05 ? dz / dist : fz;
             const calc = this.computeDynamicDamage(actor, target, actor.primeDomainBuff ? 24 : 19, 0);
-            if (this.applyHit(room, actor, target, calc.dmg, 26 + calc.staggerBonus, 9.8, dirX, dirZ, spec.hex, true, false, false, calc.isCrit, calc.isBackstab)) {
+            if (this.applyHit(room, actor, target, calc.dmg, 26 + calc.staggerBonus, 9.8, dirX, dirZ, pal.primaryHex, true, false, false, calc.isCrit, calc.isBackstab)) {
               actor.landedCurrentAction = true;
               actor.mana = clamp(actor.mana + 20, 0, actor.maxMana);
             }
           }
         }
-        this.damageAbyssalClonesInArea(room, actor, actor.x, actor.z, actor.primeDomainBuff ? 4.8 : 4.1, actor.primeDomainBuff ? 24 : 19, spec.hex);
-        this.damageZombiesInArea(room, actor, actor.x, actor.z, actor.primeDomainBuff ? 4.8 : 4.1, actor.primeDomainBuff ? 24 : 19, spec.hex);
+        this.damageAbyssalClonesInArea(room, actor, actor.x, actor.z, actor.primeDomainBuff ? 4.8 : 4.1, actor.primeDomainBuff ? 24 : 19, pal.primaryHex);
+        this.damageZombiesInArea(room, actor, actor.x, actor.z, actor.primeDomainBuff ? 4.8 : 4.1, actor.primeDomainBuff ? 24 : 19, pal.primaryHex);
         return;
       }
 
       // 6. KHEN 4th Hit: Damaging Dash Lunge slicing straight through!
       if (actor.fighterId === 'khen' && actor.comboStep === 4) {
-        this.damageObstaclesInArea(room, actor.x + fx * 1.4, actor.z + fz * 1.4, 2.8, 18, spec.hex);
+        this.damageObstaclesInArea(room, actor.x + fx * 1.4, actor.z + fz * 1.4, 2.8, 18, pal.primaryHex);
         this.pushEvent(room, {
           kind: 'shockwave',
           attackerId: actor.playerId,
           fighterId: 'khen',
+          skinId: actor.skinId,
           x: actor.x + fx * 1.4,
           y: actor.y + 0.85,
           z: actor.z + fz * 1.4,
@@ -4940,7 +5477,7 @@ export class GameRoomEngine {
           originZ: actor.z - fz * 1.2,
           dirX: fx,
           dirZ: fz,
-          colorHex: spec.hex,
+          colorHex: pal.primaryHex,
           abilitySlot: 0,
           comboStep: 4,
           m1Variant: 'heavy',
@@ -4954,7 +5491,7 @@ export class GameRoomEngine {
           const perp = Math.abs(dx * -fz + dz * fx);
           if (along >= -0.4 && along <= 5.4 && perp <= 1.85) {
             const calc = this.computeDynamicDamage(actor, target, 14, 0);
-            if (this.applyHit(room, actor, target, calc.dmg, 20 + calc.staggerBonus, 8.2, fx, fz, spec.hex, true, false, false, calc.isCrit, calc.isBackstab)) {
+            if (this.applyHit(room, actor, target, calc.dmg, 20 + calc.staggerBonus, 8.2, fx, fz, pal.primaryHex, true, false, false, calc.isCrit, calc.isBackstab)) {
               actor.landedCurrentAction = true;
               actor.speedBoostTimer = Math.max(actor.speedBoostTimer, 1.5);
               actor.mana = clamp(actor.mana + 18, 0, actor.maxMana);
@@ -4966,7 +5503,7 @@ export class GameRoomEngine {
     }
 
     if (actor.fighterId === 'damen' && slot === 3) {
-      const damenAccent = actor.skinId === 'ascended' ? 0x09090b : 0xfacc15;
+      const damenAccent = pal.primaryHex;
       if (actor.pendingHoldVariant) {
         // Hold Cast: plant permanent circular Trap on ground until stepped on!
         const cx = actor.pendingAimX ?? actor.x + fx * 4.5;
@@ -5030,9 +5567,8 @@ export class GameRoomEngine {
 
     if (actor.fighterId === 'damen' && slot === 4) {
       const volleyHitCounts = new Map<string, number>();
-      const isAscDamen = actor.skinId === 'ascended';
-      const damenColor = isAscDamen ? 0x18181b : 0xfef08a;
-      const damenAccent = isAscDamen ? 0x09090b : 0xfacc15;
+      const damenColor = pal.isDarkCore ? pal.secondaryHex : pal.coreHex;
+      const damenAccent = pal.primaryHex;
       const inDamenDomain =
         room.activeDomain?.ownerId === actor.playerId && room.activeDomain.fighterId === 'damen';
       for (const spread of [-0.36, -0.24, -0.12, 0, 0.12, 0.24, 0.36]) {
@@ -5105,17 +5641,18 @@ export class GameRoomEngine {
         anchorZ,
         4.2,
         3.6,
-        0xa855f7
+        pal.primaryHex
       );
       if (actor.pendingHoldVariant) {
         this.pushEvent(room, {
           kind: 'trap',
           attackerId: actor.playerId,
           fighterId: 'khen',
+          skinId: actor.skinId,
           x: anchorX,
           y: getMapTerrainHeight(room.mapId, anchorX, anchorZ) + 0.4,
           z: anchorZ,
-          colorHex: 0xa855f7,
+          colorHex: pal.primaryHex,
           abilitySlot: 3,
           callout: 'VOID SILENCE TRAP!',
         });
@@ -5136,7 +5673,7 @@ export class GameRoomEngine {
           vx: Math.sin(ang) * 23,
           vz: Math.cos(ang) * 23,
           rotY: ang,
-          colorHex: 0xa855f7,
+          colorHex: pal.primaryHex,
           originX: actor.x,
           originY: actor.y + 1.15,
           originZ: actor.z,
@@ -5154,12 +5691,13 @@ export class GameRoomEngine {
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: actor.fighterId,
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 0.9,
         z: actor.z,
         dirX: fx,
         dirZ: fz,
-        colorHex: 0xa855f7,
+        colorHex: pal.primaryHex,
         abilitySlot: 3,
         isComboLink: actor.pendingComboLink,
       });
@@ -5194,7 +5732,7 @@ export class GameRoomEngine {
               ab.knockback,
               fx,
               fz,
-              spec.hex,
+              pal.primaryHex,
               true,
               false,
               true,
@@ -5208,7 +5746,7 @@ export class GameRoomEngine {
       }
 
       const arenaRadius = MAP_BY_ID[room.mapId].arenaRadius;
-      this.damageObstaclesInArea(room, midX, midZ, 5.0, ab.damage * 1.4, spec.hex);
+      this.damageObstaclesInArea(room, midX, midZ, 5.0, ab.damage * 1.4, pal.primaryHex);
       const safe = resolveObstacleCollisions(room.mapId, actor.x + fx * 7.2, actor.y, actor.z + fz * 7.2, 0.48, room.obstacles);
       const r = Math.hypot(safe.x, safe.z);
       if (r > arenaRadius) {
@@ -5223,6 +5761,7 @@ export class GameRoomEngine {
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: actor.fighterId,
+        skinId: actor.skinId,
         x: midX,
         y: originY + 0.15,
         z: midZ,
@@ -5231,7 +5770,7 @@ export class GameRoomEngine {
         originZ,
         dirX: fx,
         dirZ: fz,
-        colorHex: spec.hex,
+        colorHex: pal.primaryHex,
         abilitySlot: 4,
         isComboLink: true,
         callout: 'PHANTOM BLITZ!',
@@ -5245,12 +5784,13 @@ export class GameRoomEngine {
         kind: 'beam',
         attackerId: actor.playerId,
         fighterId: actor.fighterId,
+        skinId: actor.skinId,
         x: actor.x + fx * 1.1,
         y: actor.y + 1.25,
         z: actor.z + fz * 1.1,
         dirX: fx,
         dirZ: fz,
-        colorHex: 0xfacc15,
+        colorHex: pal.primaryHex,
         hitStopMs: 95,
         abilitySlot: 4,
         counterFlow: actor.counterFlowActive,
@@ -5259,13 +5799,14 @@ export class GameRoomEngine {
         kind: 'trenchPulse',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: actor.x + fx * 1.1,
         y: actor.y + 0.3,
         z: actor.z + fz * 1.1,
         dirX: fx,
         dirZ: fz,
         radius: ab.range,
-        colorHex: 0xfacc15,
+        colorHex: pal.primaryHex,
         abilitySlot: 4,
       });
       const maxBeamVert = actor.isFlying ? 8.5 : 2.6;
@@ -5278,7 +5819,7 @@ export class GameRoomEngine {
         const perp = Math.abs(dx * -fz + dz * fx);
         if (along > 0 && along <= ab.range && perp <= 2.35) {
           const calc = this.computeDynamicDamage(actor, target, ab.damage, slot);
-          if (this.applyHit(room, actor, target, calc.dmg, ab.staggerDamage + calc.staggerBonus, ab.knockback, fx, fz, spec.hex, true, false, true, calc.isCrit, calc.isBackstab)) {
+          if (this.applyHit(room, actor, target, calc.dmg, ab.staggerDamage + calc.staggerBonus, ab.knockback, fx, fz, pal.primaryHex, true, false, true, calc.isCrit, calc.isBackstab)) {
             actor.landedCurrentAction = true;
           }
         }
@@ -5302,16 +5843,17 @@ export class GameRoomEngine {
           ? targetEnemy.z
           : actor.z + fz * 3.8;
       const groundY = getMapTerrainHeight(room.mapId, cx, cz);
-      this.spawnZone(room, actor, 'galeSnare', cx, groundY, cz, 4.6, 4.0, spec.hex);
+      this.spawnZone(room, actor, 'galeSnare', cx, groundY, cz, 4.6, 4.0, pal.primaryHex);
       this.pushEvent(room, {
         kind: 'trap',
         attackerId: actor.playerId,
         fighterId: 'marjohn',
+        skinId: actor.skinId,
         x: cx,
         y: groundY + 0.3,
         z: cz,
         radius: 4.6,
-        colorHex: spec.hex,
+        colorHex: pal.primaryHex,
         abilitySlot: 3,
         callout: 'WIND VORTEX! (RECAST 2: THUNDER)',
       });
@@ -5319,11 +5861,12 @@ export class GameRoomEngine {
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: 'marjohn',
+        skinId: actor.skinId,
         x: cx,
         y: groundY + 0.15,
         z: cz,
         radius: 4.6,
-        colorHex: spec.hex,
+        colorHex: pal.primaryHex,
         abilitySlot: 3,
       });
       actor.landedCurrentAction = true;
@@ -5336,25 +5879,27 @@ export class GameRoomEngine {
         const cx = actor.pendingAimX;
         const cz = actor.pendingAimZ;
         const zoneY = actor.isFlying ? getObstacleSupportY(room.mapId, cx, 0, cz, 0.42, room.obstacles) : actor.y;
-        this.spawnZone(room, actor, 'solarSanctuary', cx, zoneY, cz, 5.0, 3.5, spec.hex);
+        this.spawnZone(room, actor, 'solarSanctuary', cx, zoneY, cz, 5.0, 3.5, pal.primaryHex);
         this.pushEvent(room, {
           kind: 'trap',
           attackerId: actor.playerId,
           fighterId: 'jm',
+          skinId: actor.skinId,
           x: cx,
           y: zoneY + 0.3,
           z: cz,
-          colorHex: spec.hex,
+          colorHex: pal.primaryHex,
           abilitySlot: 3,
         });
         this.pushEvent(room, {
           kind: 'shockwave',
           attackerId: actor.playerId,
           fighterId: 'jm',
+          skinId: actor.skinId,
           x: cx,
           y: zoneY + 0.15,
           z: cz,
-          colorHex: spec.hex,
+          colorHex: pal.primaryHex,
           abilitySlot: 3,
         });
         actor.landedCurrentAction = true;
@@ -5365,13 +5910,14 @@ export class GameRoomEngine {
         kind: 'crescentSlash',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: actor.x + fx * 0.9,
         y: actor.y + 1.15,
         z: actor.z + fz * 0.9,
         dirX: fx,
         dirZ: fz,
         radius: 2.8,
-        colorHex: 0xfacc15,
+        colorHex: pal.primaryHex,
         abilitySlot: 3,
         comboStep: 2,
         callout: 'RISING DRAGON KICK!',
@@ -5380,11 +5926,12 @@ export class GameRoomEngine {
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: actor.x,
         y: actor.y + 0.3,
         z: actor.z,
         radius: 3.8,
-        colorHex: 0x38bdf8,
+        colorHex: pal.secondaryHex,
         abilitySlot: 3,
       });
       for (const target of room.actors) {
@@ -5401,7 +5948,7 @@ export class GameRoomEngine {
             1.2,
             fx,
             fz,
-            spec.hex,
+            pal.primaryHex,
             true,
             false,
             false,
@@ -5424,17 +5971,18 @@ export class GameRoomEngine {
     if (actor.fighterId === 'prime' && slot === 3) {
       if (!actor.pendingHoldVariant) {
         // Stage 1: crisp Magma Uppercut
-        this.damageObstaclesInArea(room, actor.x + fx * 1.4, actor.z + fz * 1.4, 3.5, 22, spec.hex);
+        this.damageObstaclesInArea(room, actor.x + fx * 1.4, actor.z + fz * 1.4, 3.5, 22, pal.primaryHex);
         this.pushEvent(room, {
           kind: 'shockwave',
           attackerId: actor.playerId,
           fighterId: 'prime',
+          skinId: actor.skinId,
           x: actor.x + fx * 1.1,
           y: actor.y + 0.5,
           z: actor.z + fz * 1.1,
           dirX: fx,
           dirZ: fz,
-          colorHex: spec.hex,
+          colorHex: pal.primaryHex,
           abilitySlot: 3,
           callout: 'MAGMA UPPERCUT!',
         });
@@ -5449,7 +5997,7 @@ export class GameRoomEngine {
           const dirX = dist > 0.05 ? dx / dist : fx;
           const dirZ = dist > 0.05 ? dz / dist : fz;
           const calc = this.computeDynamicDamage(actor, target, 14, 3);
-          const hit = this.applyHit(room, actor, target, calc.dmg, 18 + calc.staggerBonus, 5.2, dirX, dirZ, spec.hex, true, false, false, calc.isCrit, calc.isBackstab);
+          const hit = this.applyHit(room, actor, target, calc.dmg, 18 + calc.staggerBonus, 5.2, dirX, dirZ, pal.primaryHex, true, false, false, calc.isCrit, calc.isBackstab);
           if (hit) {
             actor.landedCurrentAction = true;
             target.yVel = Math.max(target.yVel, 5.8);
@@ -5465,16 +6013,17 @@ export class GameRoomEngine {
       const safe = resolveObstacleCollisions(room.mapId, cx, actor.y, cz, 0.48, room.obstacles);
       actor.x = safe.x;
       actor.z = safe.z;
-      this.damageObstaclesInArea(room, safe.x, safe.z, 4.9, ab.damage * 1.5, 0xf97316);
-      this.spawnZone(room, actor, 'moltenFissure', safe.x, actor.y, safe.z, 4.8, 3.8, 0xf97316);
+      this.damageObstaclesInArea(room, safe.x, safe.z, 4.9, ab.damage * 1.5, pal.secondaryHex);
+      this.spawnZone(room, actor, 'moltenFissure', safe.x, actor.y, safe.z, 4.8, 3.8, pal.secondaryHex);
       this.pushEvent(room, {
         kind: 'trap',
         attackerId: actor.playerId,
         fighterId: 'prime',
+        skinId: actor.skinId,
         x: safe.x,
         y: actor.y + 0.2,
         z: safe.z,
-        colorHex: 0xf97316,
+        colorHex: pal.secondaryHex,
         abilitySlot: 3,
         callout: 'MOLTEN FISSURE!',
       });
@@ -5482,12 +6031,13 @@ export class GameRoomEngine {
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: 'prime',
+        skinId: actor.skinId,
         x: safe.x,
         y: actor.y + 0.12,
         z: safe.z,
         dirX: fx,
         dirZ: fz,
-        colorHex: spec.hex,
+        colorHex: pal.primaryHex,
         abilitySlot: 3,
         isComboLink: actor.pendingComboLink,
       });
@@ -5501,12 +6051,12 @@ export class GameRoomEngine {
         const dirX = dist > 0.05 ? dx / dist : fx;
         const dirZ = dist > 0.05 ? dz / dist : fz;
         const calc = this.computeDynamicDamage(actor, target, ab.damage, 3);
-        if (this.applyHit(room, actor, target, calc.dmg, ab.staggerDamage + calc.staggerBonus, ab.knockback, dirX, dirZ, spec.hex, true, false, false, calc.isCrit, calc.isBackstab)) {
+        if (this.applyHit(room, actor, target, calc.dmg, ab.staggerDamage + calc.staggerBonus, ab.knockback, dirX, dirZ, pal.primaryHex, true, false, false, calc.isCrit, calc.isBackstab)) {
           actor.landedCurrentAction = true;
         }
       }
-      this.damageAbyssalClonesInArea(room, actor, safe.x, safe.z, 4.9, ab.damage, spec.hex);
-      this.damageZombiesInArea(room, actor, safe.x, safe.z, 4.9, ab.damage, spec.hex);
+      this.damageAbyssalClonesInArea(room, actor, safe.x, safe.z, 4.9, ab.damage, pal.primaryHex);
+      this.damageZombiesInArea(room, actor, safe.x, safe.z, 4.9, ab.damage, pal.primaryHex);
       return;
     }
 
@@ -5516,17 +6066,18 @@ export class GameRoomEngine {
       const cz = actor.pendingAimZ ?? actor.z + fz * 2.5;
       const cy = getMapTerrainHeight(room.mapId, cx, cz);
       const funnelRad = 6.2;
-      this.damageObstaclesInArea(room, cx, cz, funnelRad, ab.damage * 1.45, spec.hex);
-      this.spawnZone(room, actor, 'cat5Typhoon', cx, cy, cz, funnelRad, 2.4, spec.hex);
+      this.damageObstaclesInArea(room, cx, cz, funnelRad, ab.damage * 1.45, pal.primaryHex);
+      this.spawnZone(room, actor, 'cat5Typhoon', cx, cy, cz, funnelRad, 2.4, pal.primaryHex);
       this.pushEvent(room, {
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: 'marjohn',
+        skinId: actor.skinId,
         x: cx,
         y: cy + 0.2,
         z: cz,
         radius: funnelRad,
-        colorHex: spec.hex,
+        colorHex: pal.primaryHex,
         abilitySlot: 4,
         hitStopMs: 70,
         callout: 'TEMPEST TYPHOON!',
@@ -5549,7 +6100,7 @@ export class GameRoomEngine {
               8.0,
               d > 0.05 ? dx / d : fx,
               d > 0.05 ? dz / d : fz,
-              spec.hex,
+              pal.primaryHex,
               true,
               true,
               true,
@@ -5561,8 +6112,8 @@ export class GameRoomEngine {
           }
         }
       }
-      this.damageAbyssalClonesInArea(room, actor, cx, cz, funnelRad, ab.damage * 0.65, spec.hex);
-      this.damageZombiesInArea(room, actor, cx, cz, funnelRad, ab.damage * 0.65, spec.hex);
+      this.damageAbyssalClonesInArea(room, actor, cx, cz, funnelRad, ab.damage * 0.65, pal.primaryHex);
+      this.damageZombiesInArea(room, actor, cx, cz, funnelRad, ab.damage * 0.65, pal.primaryHex);
       return;
     }
 
@@ -5590,7 +6141,7 @@ export class GameRoomEngine {
       breakCenterZ,
       slot === 0 ? effectiveRange * 0.9 : effectiveRange,
       ab.damage * (slot >= 3 ? 1.45 : 1.2),
-      spec.hex
+      pal.primaryHex
     );
 
     if (slot === 3 || slot === 4) {
@@ -5598,12 +6149,13 @@ export class GameRoomEngine {
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: actor.fighterId,
+        skinId: actor.skinId,
         x: impactX,
         y: (actor.isFlying ? getMapTerrainHeight(room.mapId, impactX, impactZ) : actor.y) + 0.1,
         z: impactZ,
         dirX: fx,
         dirZ: fz,
-        colorHex: spec.hex,
+        colorHex: pal.primaryHex,
         abilitySlot: slot,
         isComboLink: actor.pendingComboLink,
         frenzyInside: actor.frenzyInside,
@@ -5614,13 +6166,14 @@ export class GameRoomEngine {
         kind: 'crescentSlash',
         attackerId: actor.playerId,
         fighterId: 'jm',
+        skinId: actor.skinId,
         x: actor.x + fx * 0.75,
         y: actor.y + 1.05,
         z: actor.z + fz * 0.75,
         dirX: fx,
         dirZ: fz,
         radius: 1.85,
-        colorHex: actor.comboStep === 2 ? 0x38bdf8 : 0xfacc15,
+        colorHex: actor.comboStep === 2 ? pal.secondaryHex : pal.primaryHex,
         abilitySlot: 0,
         comboStep: actor.comboStep as 1 | 2 | 3,
       });
@@ -5630,13 +6183,14 @@ export class GameRoomEngine {
           kind: 'craterSlam',
           attackerId: actor.playerId,
           fighterId: 'jm',
+          skinId: actor.skinId,
           x: actor.x + fx * 1.0,
           y: actor.y + 0.3,
           z: actor.z + fz * 1.0,
           dirX: fx,
           dirZ: fz,
           radius: 3.4,
-          colorHex: spec.hex,
+          colorHex: pal.primaryHex,
           abilitySlot: 0,
           comboStep: 4,
           m1Variant: 'heavy',
@@ -5646,12 +6200,13 @@ export class GameRoomEngine {
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: actor.fighterId,
+        skinId: actor.skinId,
         x: actor.x + fx * 0.9,
         y: actor.y + 0.12,
         z: actor.z + fz * 0.9,
         dirX: fx,
         dirZ: fz,
-        colorHex: spec.hex,
+        colorHex: pal.primaryHex,
         abilitySlot: 0,
         comboStep: 4,
         m1Variant: 'heavy',
@@ -5688,7 +6243,7 @@ export class GameRoomEngine {
         ab.knockback * kbBoost,
         dirX,
         dirZ,
-        spec.hex,
+        pal.primaryHex,
         isHeavyHit,
         false,
         slot === 4,
@@ -5712,13 +6267,14 @@ export class GameRoomEngine {
         kind: 'shockwave',
         attackerId: actor.playerId,
         fighterId: 'prime',
+        skinId: actor.skinId,
         x: burstX,
         y: actor.y + 0.85,
         z: burstZ,
         dirX: fx,
         dirZ: fz,
         radius: 2.9,
-        colorHex: 0xf97316,
+        colorHex: pal.secondaryHex,
         abilitySlot: 0,
       });
       for (const splashTarget of room.actors) {
@@ -5728,14 +6284,14 @@ export class GameRoomEngine {
         if (sd <= 2.9 && Math.abs(splashTarget.y - actor.y) <= 2.4) {
           const sx = sd > 0.05 ? (splashTarget.x - burstX) / sd : fx;
           const sz = sd > 0.05 ? (splashTarget.z - burstZ) / sd : fz;
-          this.applyHit(room, actor, splashTarget, 6, 8, 4.2, sx, sz, 0xf97316, false, false, false, false, false);
+          this.applyHit(room, actor, splashTarget, 6, 8, 4.2, sx, sz, pal.secondaryHex, false, false, false, false, false);
         }
       }
-      this.damageAbyssalClonesInArea(room, actor, burstX, burstZ, 2.9, 6, 0xf97316);
-      this.damageZombiesInArea(room, actor, burstX, burstZ, 2.9, 6, 0xf97316);
+      this.damageAbyssalClonesInArea(room, actor, burstX, burstZ, 2.9, 6, pal.secondaryHex);
+      this.damageZombiesInArea(room, actor, burstX, burstZ, 2.9, 6, pal.secondaryHex);
     }
-    this.damageAbyssalClonesInArea(room, actor, impactX, impactZ, effectiveRange, ab.damage, spec.hex);
-    this.damageZombiesInArea(room, actor, impactX, impactZ, effectiveRange, ab.damage, spec.hex);
+    this.damageAbyssalClonesInArea(room, actor, impactX, impactZ, effectiveRange, ab.damage, pal.primaryHex);
+    this.damageZombiesInArea(room, actor, impactX, impactZ, effectiveRange, ab.damage, pal.primaryHex);
     enforceDomainBarriers(room);
   }
 
@@ -5777,10 +6333,11 @@ export class GameRoomEngine {
           attackerId: attacker.playerId,
           targetId: target.playerId,
           fighterId: target.fighterId,
+          skinId: target.skinId,
           x: target.x,
           y: target.y + 1.15,
           z: target.z,
-          colorHex: FIGHTER_BY_ID[target.fighterId].hex,
+          colorHex: resolveSkinVfxPalette(target.fighterId, target.skinId).primaryHex,
           hitStopMs: 45,
           counterFlow: target.fighterId === 'jm',
           callout: target.fighterId === 'jm' ? 'COUNTER EVADE!' : 'PERFECT EVADE!',
@@ -5821,6 +6378,7 @@ export class GameRoomEngine {
           attackerId: attacker.playerId,
           targetId: target.playerId,
           fighterId: target.fighterId,
+          skinId: target.skinId,
           x: target.fighterId === 'jm' ? target.x : (attacker.x + target.x) * 0.5,
           y: target.y + 1.25,
           z: target.fighterId === 'jm' ? target.z : (attacker.z + target.z) * 0.5,
@@ -5829,7 +6387,7 @@ export class GameRoomEngine {
           originZ: parryOriginZ,
           dirX: -dirX,
           dirZ: -dirZ,
-          colorHex: FIGHTER_BY_ID[target.fighterId].hex,
+          colorHex: resolveSkinVfxPalette(target.fighterId, target.skinId).primaryHex,
           hitStopMs: 90,
           isCounter: target.fighterId === 'jm',
           rpsOutcome: 'parry_beats_strike',
@@ -5880,10 +6438,11 @@ export class GameRoomEngine {
           attackerId: attacker.playerId,
           targetId: target.playerId,
           fighterId: attacker.fighterId,
+          skinId: attacker.skinId,
           x: target.x,
           y: target.y + 1.3,
           z: target.z,
-          colorHex: 0xf43f5e,
+          colorHex: resolveSkinVfxPalette(attacker.fighterId, attacker.skinId).primaryHex,
           hitStopMs: 75,
           callout: 'GUARD BREAK!',
         });
@@ -5900,10 +6459,11 @@ export class GameRoomEngine {
           attackerId: attacker.playerId,
           targetId: target.playerId,
           fighterId: target.fighterId,
+          skinId: target.skinId,
           x: target.x,
           y: target.y + 1.25,
           z: target.z,
-          colorHex: FIGHTER_BY_ID[target.fighterId].hex,
+          colorHex: resolveSkinVfxPalette(target.fighterId, target.skinId).primaryHex,
           damage: reduced,
         });
         if (target.hp <= 0) {
@@ -5929,6 +6489,7 @@ export class GameRoomEngine {
     target.hp = target.isDummy ? Math.max(1, target.hp - finalDmg) : Math.max(0, target.hp - finalDmg);
     target.damagePhase = getDamagePhase(target.hp, target.maxHp, target.isKO);
     target.lastDamagedAt = room.matchTime;
+    this.clearActorEmote(target);
     if (target.isDummy) {
       if (!target.dummyDpsTracker) {
         target.dummyDpsTracker = createDummyDpsTracker();
@@ -5944,20 +6505,22 @@ export class GameRoomEngine {
       tryCancelCastingDomainOnHit(room, target, attacker, this.getAwakeningHelpers());
     }
 
-    // Domain Expansion gauge charging on damage dealt & taken
-    if (!room.activeDomain || room.activeDomain.ownerId !== attacker.playerId) {
-      attacker.domainGauge = addDomainCharge(
-        attacker.domainGauge ?? 0,
-        finalDmg * 0.6,
-        getDomainChargeMultiplier(room, attacker)
-      );
-    }
-    if (!target.isDummy) {
-      target.domainGauge = addDomainCharge(
-        target.domainGauge ?? 0,
-        finalDmg * 0.45,
-        getDomainChargeMultiplier(room, target)
-      );
+    // Domain Expansion gauge charging on damage dealt & taken (2x slower curve)
+    if (!isGunHavocMode(room.gameMode)) {
+      if (!room.activeDomain || room.activeDomain.ownerId !== attacker.playerId) {
+        attacker.domainGauge = addDomainCharge(
+          attacker.domainGauge ?? 0,
+          finalDmg * 0.3,
+          getDomainChargeMultiplier(room, attacker)
+        );
+      }
+      if (!target.isDummy) {
+        target.domainGauge = addDomainCharge(
+          target.domainGauge ?? 0,
+          finalDmg * 0.225,
+          getDomainChargeMultiplier(room, target)
+        );
+      }
     }
 
     // Update Attacker Combo (resets if no damage dealt for 2.0 seconds) & Passives
@@ -5983,10 +6546,11 @@ export class GameRoomEngine {
           kind: 'overdrive',
           targetId: target.playerId,
           fighterId: target.fighterId,
+          skinId: target.skinId,
           x: target.x,
           y: target.y + 1.3,
           z: target.z,
-          colorHex: 0xf43f5e,
+          colorHex: resolveSkinVfxPalette(target.fighterId, target.skinId).primaryHex,
         });
       }
     }
@@ -6031,6 +6595,7 @@ export class GameRoomEngine {
       attackerId: attacker.playerId,
       targetId: target.playerId,
       fighterId: attacker.fighterId,
+      skinId: attacker.skinId,
       x: target.x,
       y: target.y + 1.15,
       z: target.z,
@@ -6077,6 +6642,7 @@ export class GameRoomEngine {
     target.koByFighterId = attacker?.fighterId ?? target.fighterId;
     target.damagePhase = 'DEFEATED';
     target.actionState = 'ko';
+    target.activeEmote = null;
     target.shieldActive = false;
     target.parryWindow = false;
     target.blockHeld = false;
@@ -6150,6 +6716,7 @@ export class GameRoomEngine {
         attackerId: attacker?.playerId,
         targetId: target.playerId,
         fighterId: target.fighterId,
+        skinId: target.skinId,
         x: target.x,
         y: target.y + 1.1,
         z: target.z,
@@ -6160,15 +6727,18 @@ export class GameRoomEngine {
       return;
     }
 
+    const koFighter = attacker?.fighterId ?? target.fighterId;
+    const koSkin = attacker?.skinId ?? target.skinId;
     this.pushEvent(room, {
       kind: 'ko',
       attackerId: attacker?.playerId,
       targetId: target.playerId,
-      fighterId: attacker?.fighterId ?? target.fighterId,
+      fighterId: koFighter,
+      skinId: koSkin,
       x: target.x,
       y: target.y + 1.0,
       z: target.z,
-      colorHex: FIGHTER_BY_ID[attacker?.fighterId ?? target.fighterId].hex,
+      colorHex: resolveSkinVfxPalette(koFighter, koSkin).primaryHex,
       hitStopMs: 120,
       callout: causeText,
       koStyle: target.koStyle,
@@ -6484,6 +7054,12 @@ export class GameRoomEngine {
       bot.botDangerActive = dangerFound;
     }
 
+    // Gun Supply Havoc dedicated Bot AI: seek chests & guns, use throwables, fire guns or knife M1 (zero skills/domains)
+    if (isGunHavocMode(room.gameMode)) {
+      this.tickGunHavocBot(room, bot, dt);
+      return;
+    }
+
     // Race toward Awakening Orbs if active & bot is not awakened
     if (room.awakeningPhase === 'ORBS_ACTIVE' && !bot.awakened && (bot.botOrbDist ?? 0) > 0.2) {
       bot.moveX = bot.botOrbDirX ?? 0;
@@ -6616,6 +7192,19 @@ export class GameRoomEngine {
         if (activeConnected) room.lastEmptyAt = now;
       }
 
+      if (room.phase === 'mapVote') {
+        const prevTenths = Math.ceil(room.mapVoteRemaining * 10);
+        room.mapVoteRemaining -= dt;
+        if (room.mapVoteRemaining <= 0) {
+          room.mapVoteRemaining = 0;
+          room.mapId = resolveArenaPoolVoteWinner(room.mapVotePool, room.mapVotes);
+          this.startCountdown(room);
+        } else if (Math.ceil(room.mapVoteRemaining * 10) !== prevTenths) {
+          this.broadcastRoomState(room);
+        }
+        continue;
+      }
+
       if (room.phase === 'countdown') {
         room.countdown -= dt;
         if (room.countdown <= 0) {
@@ -6632,7 +7221,9 @@ export class GameRoomEngine {
       if (room.phase === 'roundEnd') {
         room.countdown -= dt;
         if (room.countdown <= 0) {
-          this.startCountdown(room);
+          room.countdown = 0;
+          room.roundNumber += 1;
+          this.startMapVote(room, 'nextRound');
         } else {
           this.broadcastRoomState(room);
         }
@@ -6770,6 +7361,7 @@ export class GameRoomEngine {
                   kind: 'hit',
                   targetId: actor.playerId,
                   fighterId: actor.fighterId,
+                  skinId: actor.skinId,
                   x: actor.x,
                   y: actor.y + 1.2,
                   z: actor.z,
@@ -7060,8 +7652,142 @@ export class GameRoomEngine {
         }
       }
 
-      // 1-Minute Sudden Death Shrinking Storm Zone (always active in sudden_death; paused/reset during Orbs & Cutscene, re-centered post-cutscene)
+      // Gun Supply Havoc: 30s Supply Drops, Chest Opening, & Ground Gun Pickups
+      if (isGunHavocMode(room.gameMode)) {
+        if (room.matchTime >= room.nextSupplyDropAt) {
+          room.supplyWave += 1;
+          room.nextSupplyDropAt += GUN_SUPPLY_DROP_INTERVAL_SEC;
+          const waveSeed = ((Date.now() ^ (room.supplyWave * 2654435761)) >>> 0) || room.supplyWave * 997;
+          this.spawnGunHavocWave(room, room.supplyWave, waveSeed, true);
+        }
+
+        // Supply Chests
+        const remainingChests: SupplyChestState[] = [];
+        for (const chest of room.supplyChests) {
+          if (chest.opened) {
+            chest.fadeTimer = Math.max(0, chest.fadeTimer - dt);
+            if (chest.fadeTimer > 0) remainingChests.push(chest);
+            continue;
+          }
+          let openedBy: InternalActor | null = null;
+          for (const actor of room.actors) {
+            if (actor.isKO || actor.isDummy || actor.isNpcBoss) continue;
+            const d = Math.hypot(actor.x - chest.x, actor.z - chest.z);
+            if (d <= 1.85 && Math.abs(actor.y + 0.8 - chest.y) <= 2.2) {
+              openedBy = actor;
+              break;
+            }
+          }
+          if (openedBy) {
+            chest.opened = true;
+            chest.fadeTimer = 1.6;
+            const gunSpec = getGunWeaponSpec(chest.rewardGunId);
+            const curSpec = getGunWeaponSpec(openedBy.gunId);
+            if (curSpec.isMelee || (openedBy.gunAmmo ?? 0) <= 0 || gunSpec.tier >= curSpec.tier) {
+              openedBy.gunId = chest.rewardGunId;
+              openedBy.gunAmmo = gunSpec.maxAmmo;
+              openedBy.gunMaxAmmo = gunSpec.maxAmmo;
+            }
+            let itemNote = '';
+            if (chest.rewardItemKind && !openedBy.heldItem) {
+              openedBy.heldItem = chest.rewardItemKind;
+              openedBy.itemCooldown = 0;
+              const itSpec = TACTICAL_ITEMS_BY_KIND[chest.rewardItemKind];
+              if (itSpec) itemNote = ` + ${itSpec.shortLabel}`;
+            }
+            this.pushEvent(room, {
+              kind: 'chestOpen',
+              targetId: openedBy.playerId,
+              x: chest.x,
+              y: chest.y + 0.65,
+              z: chest.z,
+              colorHex: gunSpec.colorHex,
+              hitStopMs: 0,
+              callout: `CHEST: ${gunSpec.shortLabel}${itemNote}!`,
+            });
+            remainingChests.push(chest);
+          } else {
+            remainingChests.push(chest);
+          }
+        }
+        room.supplyChests = remainingChests;
+
+        // Ground Gun Drops
+        const nextGunDrops: GunPickupDropState[] = [];
+        for (const gdrop of room.gunDrops) {
+          if (!gdrop.active) continue;
+          let bestPull: InternalActor | null = null;
+          let bestDist = 2.8;
+          for (const actor of room.actors) {
+            if (actor.isKO || actor.isDummy || actor.isNpcBoss) continue;
+            const curSpec = getGunWeaponSpec(actor.gunId);
+            const dropSpec = getGunWeaponSpec(gdrop.gunId);
+            const shouldWant =
+              curSpec.isMelee ||
+              (actor.gunAmmo ?? 0) <= 0 ||
+              dropSpec.tier > curSpec.tier ||
+              (actor.gunId === gdrop.gunId && (actor.gunAmmo ?? 0) < gdrop.ammo);
+            if (!shouldWant) continue;
+            const d = Math.hypot(actor.x - gdrop.x, actor.z - gdrop.z);
+            if (d < bestDist && Math.abs(actor.y + 0.8 - gdrop.y) <= 2.3) {
+              bestDist = d;
+              bestPull = actor;
+            }
+          }
+          if (bestPull) {
+            gdrop.magnetTargetId = bestPull.playerId;
+            const dx = bestPull.x - gdrop.x;
+            const dy = bestPull.y + 0.9 - gdrop.y;
+            const dz = bestPull.z - gdrop.z;
+            const d3 = Math.max(0.01, Math.hypot(dx, dy, dz));
+            const step = Math.min(d3, 8.6 * dt);
+            gdrop.x += (dx / d3) * step;
+            gdrop.y += (dy / d3) * step;
+            gdrop.z += (dz / d3) * step;
+          } else {
+            gdrop.magnetTargetId = null;
+          }
+
+          let collected = false;
+          for (const actor of room.actors) {
+            if (actor.isKO || actor.isDummy || actor.isNpcBoss) continue;
+            const curSpec = getGunWeaponSpec(actor.gunId);
+            const dropSpec = getGunWeaponSpec(gdrop.gunId);
+            const canCollect =
+              curSpec.isMelee ||
+              (actor.gunAmmo ?? 0) <= 0 ||
+              dropSpec.tier >= curSpec.tier ||
+              (actor.gunId === gdrop.gunId && (actor.gunAmmo ?? 0) < gdrop.ammo);
+            if (!canCollect) continue;
+            const d = Math.hypot(actor.x - gdrop.x, actor.z - gdrop.z);
+            if (d <= 1.35 && Math.abs(actor.y + 0.8 - gdrop.y) <= 1.8) {
+              actor.gunId = gdrop.gunId;
+              actor.gunAmmo = gdrop.ammo;
+              actor.gunMaxAmmo = dropSpec.maxAmmo;
+              gdrop.active = false;
+              collected = true;
+              this.pushEvent(room, {
+                kind: 'itemPickup',
+                targetId: actor.playerId,
+                x: gdrop.x,
+                y: gdrop.y + 0.4,
+                z: gdrop.z,
+                colorHex: dropSpec.colorHex,
+                callout: `EQUIPPED ${dropSpec.shortLabel} (${gdrop.ammo})!`,
+              });
+              break;
+            }
+          }
+          if (!collected) {
+            nextGunDrops.push(gdrop);
+          }
+        }
+        room.gunDrops = nextGunDrops;
+      }
+
+      // 1-Minute Sudden Death Shrinking Storm Zone (always active in sudden_death; delayed to 150s in Gun Supply Havoc; paused/reset during Orbs & Cutscene)
       room.stormMaxRadius = arenaRadius;
+      const stormStartTime = isGunHavocMode(room.gameMode) ? 150.0 : 60.0;
       if (room.gameMode === 'sudden_death') {
         room.stormActive = true;
       } else if (room.awakeningPhase === 'ORBS_ACTIVE' || room.awakeningPhase === 'CUTSCENE') {
@@ -7071,7 +7797,7 @@ export class GameRoomEngine {
           room.stormCenterX = 0;
           room.stormCenterZ = 0;
         }
-      } else if (!room.isTrainingMode && !room.stormActive && room.matchTime >= 60.0) {
+      } else if (!room.isTrainingMode && !room.stormActive && room.matchTime >= stormStartTime) {
         room.stormActive = true;
         room.stormRadius = arenaRadius;
         room.stormCenterX = 0;
@@ -7103,6 +7829,7 @@ export class GameRoomEngine {
                 kind: 'hazardHit',
                 targetId: actor.playerId,
                 fighterId: actor.fighterId,
+                skinId: actor.skinId,
                 x: actor.x,
                 y: actor.y + 1.0,
                 z: actor.z,
@@ -7154,6 +7881,7 @@ export class GameRoomEngine {
         actor.strengthBuffTimer = Math.max(0, (actor.strengthBuffTimer ?? 0) - dt);
         actor.slowTimer = Math.max(0, actor.slowTimer - dt);
         actor.stunImmunityTimer = Math.max(0, (actor.stunImmunityTimer ?? 0) - dt);
+        actor.flashBlindTimer = Math.max(0, (actor.flashBlindTimer ?? 0) - dt);
 
         // Standalone 1.5s Dash Cooldown sync
         actor.dashCharges = actor.dashCooldown <= 0.01 ? 1 : 0;
@@ -7212,7 +7940,7 @@ export class GameRoomEngine {
                       vx: Math.sin(ang) * projSpeed,
                       vz: Math.cos(ang) * projSpeed,
                       rotY: ang,
-                      colorHex: 0x22d3ee,
+                      colorHex: resolveSkinVfxPalette('marjohn', actor.skinId).secondaryHex,
                       originX: sx,
                       originY: sy,
                       originZ: sz,
@@ -7334,16 +8062,18 @@ export class GameRoomEngine {
               Math.hypot(actor.x - z.x, actor.z - z.z) <= z.radius + 0.5
           );
           if (fissure) {
+            const pPal = resolveSkinVfxPalette('prime', actor.skinId);
             actor.dashEruptedThisDash = true;
             room.zones = room.zones.filter((z) => z.id !== fissure.id);
             this.pushEvent(room, {
               kind: 'trapTrigger',
               attackerId: actor.playerId,
               fighterId: 'prime',
+              skinId: actor.skinId,
               x: fissure.x,
               y: fissure.y + 0.35,
               z: fissure.z,
-              colorHex: 0xfb923c,
+              colorHex: pPal.secondaryHex,
               abilitySlot: 2,
               callout: 'STEAM ERUPTION!',
             });
@@ -7351,10 +8081,11 @@ export class GameRoomEngine {
               kind: 'shockwave',
               attackerId: actor.playerId,
               fighterId: 'prime',
+              skinId: actor.skinId,
               x: fissure.x,
               y: fissure.y + 0.12,
               z: fissure.z,
-              colorHex: 0xf43f5e,
+              colorHex: pPal.primaryHex,
               abilitySlot: 3,
               isComboLink: true,
             });
@@ -7372,7 +8103,7 @@ export class GameRoomEngine {
                   10.0,
                   d > 0.05 ? (target.x - fissure.x) / d : 0,
                   d > 0.05 ? (target.z - fissure.z) / d : 1,
-                  0xf43f5e,
+                  pPal.primaryHex,
                   true,
                   false,
                   false,
@@ -7401,12 +8132,19 @@ export class GameRoomEngine {
         actor.insideBuildingId = tz.insideBuildingId;
         actor.stealthPatchId = tz.stealthPatchId;
         actor.terrainWaterMult = tz.speedMultiplier;
+        actor.inSmokeCloud = room.zones.some(
+          (z) =>
+            z.kind === 'smokeCloud' &&
+            Math.hypot(actor.x - z.x, actor.z - z.z) <= z.radius &&
+            Math.abs(actor.y - z.y) <= 3.2
+        );
         actor.stealthed = Boolean(
-          tz.inStealth &&
-            !actor.isKO &&
-            room.matchTime - actor.lastAbilityAt > 1.2 &&
-            room.matchTime - actor.lastDamagedAt > 1.2 &&
-            actor.channelKind === null
+          !actor.isKO &&
+            actor.channelKind === null &&
+            ((tz.inStealth &&
+              room.matchTime - actor.lastAbilityAt > 1.2 &&
+              room.matchTime - actor.lastDamagedAt > 1.2) ||
+              (actor.inSmokeCloud && room.matchTime - actor.lastAbilityAt > 0.35))
         );
         actor.primeDomainBuff = Boolean(
           actor.fighterId === 'prime' &&
@@ -7428,6 +8166,7 @@ export class GameRoomEngine {
               kind: 'hazardHit',
               targetId: actor.playerId,
               fighterId: actor.fighterId,
+              skinId: actor.skinId,
               x: actor.x,
               y: actor.y + 0.85,
               z: actor.z,
@@ -7546,8 +8285,14 @@ export class GameRoomEngine {
             this.executeGrabImpact(room, actor);
           } else if (actor.abilitySlot !== null && !actor.windupTriggered) {
             const slotVal = actor.abilitySlot;
+            const gunWindup =
+              isGunHavocMode(room.gameMode) && slotVal === 0
+                ? getGunWeaponSpec(actor.gunId).windup
+                : null;
             const awAb =
-              actor.awakened && (slotVal === 0 || slotVal === 2 || slotVal === 3 || slotVal === 4 || slotVal === 6)
+              gunWindup === null &&
+              actor.awakened &&
+              (slotVal === 0 || slotVal === 2 || slotVal === 3 || slotVal === 4 || slotVal === 6)
                 ? getAwakenedAbility(actor.fighterId, slotVal as 0 | 2 | 3 | 4 | 6)
                 : null;
             const ab = awAb
@@ -7558,16 +8303,20 @@ export class GameRoomEngine {
               ? ASCENDED_ABILITIES[actor.fighterId]
               : FIGHTER_BY_ID[actor.fighterId].abilities[slotVal === 6 ? 4 : slotVal];
             const jmSanctuaryWindup =
+              gunWindup === null &&
               actor.fighterId === 'jm' &&
               slotVal === 6 &&
               room.activeDomain?.ownerId === actor.playerId &&
               room.activeDomain.fighterId === 'jm';
             const primeDomainWindup =
+              gunWindup === null &&
               slotVal === 0 &&
               actor.fighterId === 'prime' &&
               Boolean(actor.primeDomainBuff);
             const effectiveWindup =
-              actor.abilitySlot === 0 && actor.fighterId === 'prime' && actor.comboStep === 4
+              gunWindup !== null
+                ? gunWindup
+                : actor.abilitySlot === 0 && actor.fighterId === 'prime' && actor.comboStep === 4
                 ? (ab.windup + 0.08) / (primeDomainWindup ? PRIME_DOMAIN_CONFIG.m1SpeedMult : 1)
                 : primeDomainWindup
                 ? ab.windup / PRIME_DOMAIN_CONFIG.m1SpeedMult
@@ -7632,12 +8381,13 @@ export class GameRoomEngine {
                 kind: 'whiff',
                 targetId: actor.playerId,
                 fighterId: actor.fighterId,
+                skinId: actor.skinId,
                 x: actor.x,
                 y: actor.y + 1.35,
                 z: actor.z,
                 dirX: Math.sin(actor.rotY),
                 dirZ: Math.cos(actor.rotY),
-                colorHex: FIGHTER_BY_ID[actor.fighterId].hex,
+                colorHex: resolveSkinVfxPalette(actor.fighterId, actor.skinId).primaryHex,
                 whiffSlot: prevSlot,
                 abilitySlot: prevSlot ?? undefined,
               });
@@ -8002,6 +8752,7 @@ export class GameRoomEngine {
 
           if (didBounce) {
             p.hitIds.clear();
+            const dPal = resolveSkinVfxPalette('damen', p.skinId);
             this.pushEvent(room, {
               kind: 'shockwave',
               attackerId: p.ownerId,
@@ -8011,7 +8762,7 @@ export class GameRoomEngine {
               y: p.y,
               z: p.z,
               radius: 1.0,
-              colorHex: p.skinId === 'ascended' ? 0x18181b : 0xfef08a,
+              colorHex: dPal.isDarkCore ? dPal.secondaryHex : dPal.coreHex,
             });
           }
         }
@@ -8029,15 +8780,18 @@ export class GameRoomEngine {
             const detZ = p.targetZ ?? p.z;
             const detGroundY = getMapTerrainHeight(room.mapId, detX, detZ);
             const blastRadius = 6.2;
+            const jmSkin = p.skinId ?? owner?.skinId;
+            const jmPal = resolveSkinVfxPalette('jm', jmSkin);
             this.pushEvent(room, {
               kind: 'fireballImpact',
               attackerId: p.ownerId,
               fighterId: 'jm',
+              skinId: jmSkin,
               x: detX,
               y: detGroundY + 0.3,
               z: detZ,
               radius: blastRadius,
-              colorHex: 0xfacc15,
+              colorHex: jmPal.primaryHex,
               hitStopMs: 115,
               abilitySlot: 5,
               callout: 'SOLAR DETONATION!',
@@ -8061,7 +8815,7 @@ export class GameRoomEngine {
                     p.knockback,
                     nx,
                     nz,
-                    0xfacc15,
+                    jmPal.primaryHex,
                     true,
                     false,
                     true,
@@ -8070,8 +8824,8 @@ export class GameRoomEngine {
                   );
                 }
               }
-              this.damageAbyssalClonesInArea(room, owner, detX, detZ, blastRadius, p.damage, 0xfacc15);
-              this.damageZombiesInArea(room, owner, detX, detZ, blastRadius, p.damage, 0xfacc15);
+              this.damageAbyssalClonesInArea(room, owner, detX, detZ, blastRadius, p.damage, jmPal.primaryHex);
+              this.damageZombiesInArea(room, owner, detX, detZ, blastRadius, p.damage, jmPal.primaryHex);
             }
             continue;
           }
@@ -8086,17 +8840,19 @@ export class GameRoomEngine {
             const detX = p.x;
             const detZ = p.z;
             const detY = getMapTerrainHeight(room.mapId, detX, detZ);
-            this.damageObstaclesInArea(room, detX, detZ, 3.6, 22, 0xf97316);
+            const pSkin = p.skinId ?? owner?.skinId ?? 'ascended';
+            const pPal = resolveSkinVfxPalette('prime', pSkin);
+            this.damageObstaclesInArea(room, detX, detZ, 3.6, 22, pPal.secondaryHex);
             this.pushEvent(room, {
               kind: 'meteorBoulder',
               attackerId: p.ownerId,
               fighterId: 'prime',
-              skinId: p.skinId ?? 'ascended',
+              skinId: pSkin,
               x: detX,
               y: detY + 0.35,
               z: detZ,
               radius: 3.6,
-              colorHex: 0xf97316,
+              colorHex: pPal.secondaryHex,
               hitStopMs: 30,
               abilitySlot: 7,
             });
@@ -8117,7 +8873,7 @@ export class GameRoomEngine {
                     p.knockback,
                     d > 0.05 ? dx / d : 0,
                     d > 0.05 ? dz / d : 1,
-                    0xf97316,
+                    pPal.secondaryHex,
                     true,
                     false,
                     false,
@@ -8126,8 +8882,8 @@ export class GameRoomEngine {
                   );
                 }
               }
-              this.damageAbyssalClonesInArea(room, owner, detX, detZ, 3.6, p.damage, 0xf97316);
-              this.damageZombiesInArea(room, owner, detX, detZ, 3.6, p.damage, 0xf97316);
+              this.damageAbyssalClonesInArea(room, owner, detX, detZ, 3.6, p.damage, pPal.secondaryHex);
+              this.damageZombiesInArea(room, owner, detX, detZ, 3.6, p.damage, pPal.secondaryHex);
             }
             continue;
           }
@@ -8153,7 +8909,7 @@ export class GameRoomEngine {
           this.damageObstacle(room, hitObs, p.pierceObstacles ? 999 : Math.round(p.damage * 1.45), p.x, relY, p.z, p.colorHex);
           if (!p.pierceObstacles) {
             if (p.kind === 'crescent' && owner && !room.zones.some((z) => z.ownerId === owner.playerId && z.kind === 'voidAnchor' && z.remaining > 2.6)) {
-              this.spawnZone(room, owner, 'voidAnchor', p.x, Math.max(0, relY - 0.8), p.z, 3.4, 2.5, 0xa855f7);
+              this.spawnZone(room, owner, 'voidAnchor', p.x, Math.max(0, relY - 0.8), p.z, 3.4, 2.5, resolveSkinVfxPalette('khen', p.skinId ?? owner.skinId).primaryHex);
             }
             continue;
           }
@@ -8170,6 +8926,7 @@ export class GameRoomEngine {
               kind: 'shockwave',
               attackerId: owner.playerId,
               fighterId: 'marjohn',
+              skinId: p.skinId ?? owner.skinId,
               x: p.x,
               y: 0.35,
               z: p.z,
@@ -8201,7 +8958,12 @@ export class GameRoomEngine {
             const d = Math.hypot(target.x - p.x, target.z - p.z);
             const targetMidY = target.y + 1.05;
             const hitRadius = resolveProjectileHitRadius(p.kind);
-            const maxYDiff = p.kind === 'jmBolt' || p.kind === 'tornadoVortex' ? 2.4 : 1.45;
+            const maxYDiff =
+              p.kind === 'jmBolt' || p.kind === 'tornadoVortex'
+                ? 2.4
+                : p.kind === 'gunBullet' || p.kind === 'pellet' || p.kind === 'rifleRound' || p.kind === 'sniperBeam' || p.kind === 'minigunRound'
+                ? 1.75
+                : 1.45;
             if (d <= hitRadius && Math.abs(targetMidY - relY) <= maxYDiff) {
               p.hitIds.add(target.playerId);
               const priorVolleyHits = p.volleyHitCounts?.get(target.playerId) ?? 0;
@@ -8228,6 +8990,7 @@ export class GameRoomEngine {
                   ? 3
                   : 0;
               const calcDamageBase =
+                !isGunHavocMode(room.gameMode) &&
                 owner.fighterId === 'damen' &&
                 (p.kind === 'bullet' || p.kind === 'magnum' || p.kind === 'solarRailgun')
                   ? scaledBaseDamage *
@@ -8243,6 +9006,7 @@ export class GameRoomEngine {
                 p.kind === 'jmBeam' ||
                 p.kind === 'windBlade' ||
                 p.kind === 'solarRailgun' ||
+                p.kind === 'sniperBeam' ||
                 p.kind === 'tornadoVortex';
               const effectiveStagger = isPrimaryVolleyHit
                 ? p.staggerDamage + calc.staggerBonus
@@ -8288,11 +9052,12 @@ export class GameRoomEngine {
                     kind: 'shockwave',
                     attackerId: owner.playerId,
                     fighterId: 'marjohn',
+                    skinId: owner.skinId,
                     x: p.x,
                     y: Math.max(0.3, relY),
                     z: p.z,
                     radius: 3.4,
-                    colorHex: 0x22d3ee,
+                    colorHex: resolveSkinVfxPalette('marjohn', owner.skinId).secondaryHex,
                   });
                 }
                 if (p.kind === 'crescent' && owner.awakened) {
@@ -8302,10 +9067,11 @@ export class GameRoomEngine {
                     attackerId: owner.playerId,
                     targetId: target.playerId,
                     fighterId: owner.fighterId,
+                    skinId: owner.skinId,
                     x: target.x,
                     y: target.y + 1.4,
                     z: target.z,
-                    colorHex: 0xa855f7,
+                    colorHex: resolveSkinVfxPalette(owner.fighterId, owner.skinId).primaryHex,
                     callout: 'SILENCED!',
                   });
                 }
@@ -8319,13 +9085,14 @@ export class GameRoomEngine {
                   attackerId: owner.playerId,
                   targetId: target.playerId,
                   fighterId: owner.fighterId,
+                  skinId: owner.skinId,
                   x: target.x,
                   y: target.y + 1.15,
                   z: target.z,
                   originX: owner.x,
                   originY: owner.y + 1.05,
                   originZ: owner.z,
-                  colorHex: 0xfacc15,
+                  colorHex: resolveSkinVfxPalette(owner.fighterId, owner.skinId).primaryHex,
                 });
               }
               if (
@@ -8336,7 +9103,7 @@ export class GameRoomEngine {
                   (z) => z.ownerId === owner.playerId && z.kind === 'voidAnchor'
                 );
                 if (!existingAnchor) {
-                  this.spawnZone(room, owner, 'voidAnchor', target.x, target.y, target.z, 4.2, 3.6, 0xa855f7);
+                  this.spawnZone(room, owner, 'voidAnchor', target.x, target.y, target.z, 4.2, 3.6, resolveSkinVfxPalette('khen', owner.skinId).primaryHex);
                 } else {
                   existingAnchor.x = target.x;
                   existingAnchor.y = target.y;
@@ -8350,6 +9117,7 @@ export class GameRoomEngine {
                 p.kind !== 'jmBeam' &&
                 p.kind !== 'windBlade' &&
                 p.kind !== 'solarRailgun' &&
+                p.kind !== 'sniperBeam' &&
                 p.kind !== 'tornadoVortex'
               ) {
                 consumed = true;
@@ -8428,12 +9196,13 @@ export class GameRoomEngine {
           owner &&
           !room.zones.some((z) => z.ownerId === owner.playerId && z.kind === 'voidAnchor')
         ) {
-          this.spawnZone(room, owner, 'voidAnchor', p.x, Math.max(0, relY - 0.8), p.z, 4.2, 3.6, 0xa855f7);
+          this.spawnZone(room, owner, 'voidAnchor', p.x, Math.max(0, relY - 0.8), p.z, 4.2, 3.6, resolveSkinVfxPalette('khen', p.skinId ?? owner.skinId).primaryHex);
         } else if (!consumed && p.kind === 'tornadoVortex' && owner) {
           this.pushEvent(room, {
             kind: 'shockwave',
             attackerId: owner.playerId,
             fighterId: 'marjohn',
+            skinId: p.skinId ?? owner.skinId,
             x: p.x,
             y: 0.35,
             z: p.z,
@@ -8455,14 +9224,16 @@ export class GameRoomEngine {
             }
           }
         } else if (!consumed && p.age >= p.maxAge && p.kind === 'lasso' && p.hitIds.size === 0) {
+          const dSkin = p.skinId ?? owner?.skinId;
           this.pushEvent(room, {
             kind: 'whiff',
             targetId: p.ownerId,
             fighterId: 'damen',
+            skinId: dSkin,
             x: p.x,
             y: Math.max(0.5, relY),
             z: p.z,
-            colorHex: 0xf59e0b,
+            colorHex: resolveSkinVfxPalette('damen', dSkin).primaryHex,
             whiffSlot: 3,
             abilitySlot: 3,
           });
@@ -8511,10 +9282,11 @@ export class GameRoomEngine {
         } else if (z.kind === 'moltenFissure') {
           if (z.tickTimer >= 0.55) {
             z.tickTimer = 0;
+            const pHex = resolveSkinVfxPalette('prime', owner.skinId).secondaryHex;
             for (const target of room.actors) {
               if (target.playerId === z.ownerId || target.isKO) continue;
               if (Math.hypot(target.x - z.x, target.z - z.z) <= z.radius && Math.abs(target.y - z.y) <= 2.2) {
-                this.applyHit(room, owner, target, 4, 8, 1.5, 0, 0, 0xf97316, false);
+                this.applyHit(room, owner, target, 4, 8, 1.5, 0, 0, pHex, false);
               }
             }
           }
@@ -8540,6 +9312,8 @@ export class GameRoomEngine {
               triggeredHit = Math.hypot(target.x - closestX, target.z - closestZ) <= 1.25;
             }
             if (triggeredHit) {
+              const dPal = resolveSkinVfxPalette('damen', owner.skinId);
+              const trapHex = dPal.isDarkCore ? dPal.secondaryHex : dPal.primaryHex;
               z.triggered = true;
               removeZone = true;
               this.pushEvent(room, {
@@ -8552,14 +9326,14 @@ export class GameRoomEngine {
                 y: target.y + 0.9,
                 z: target.z,
                 radius: z.radius,
-                colorHex: owner.skinId === 'ascended' ? 0x18181b : 0xfacc15,
+                colorHex: trapHex,
                 hitStopMs: 55,
                 callout: 'SOLAR SNAP!',
               });
               const dx = owner.x - target.x;
               const dz = owner.z - target.z;
               const d = Math.max(0.01, Math.hypot(dx, dz));
-              this.applyHit(room, owner, target, owner.awakened ? 22 : 19, 32, 8.8, dx / d, dz / d, owner.skinId === 'ascended' ? 0x18181b : 0xfacc15, true, true, false, true);
+              this.applyHit(room, owner, target, owner.awakened ? 22 : 19, 32, 8.8, dx / d, dz / d, trapHex, true, true, false, true);
               applyDirectStun(target, 0.58, false);
               break;
             }
@@ -8583,6 +9357,7 @@ export class GameRoomEngine {
             const dz = target.z - z.z;
             const d = Math.hypot(dx, dz);
             if (d <= z.radius && Math.abs(target.y - z.y) <= 2.0) {
+              const kHex = resolveSkinVfxPalette('khen', owner.skinId).primaryHex;
               z.triggered = true;
               removeZone = true;
               this.pushEvent(room, {
@@ -8590,16 +9365,17 @@ export class GameRoomEngine {
                 attackerId: owner.playerId,
                 targetId: target.playerId,
                 fighterId: 'khen',
+                skinId: owner.skinId,
                 x: z.x,
                 y: z.y + 0.9,
                 z: z.z,
-                colorHex: 0xa855f7,
+                colorHex: kHex,
                 hitStopMs: 55,
                 callout: 'DECOY COUNTER!',
               });
               const nx = d > 0.05 ? dx / d : 0;
               const nz = d > 0.05 ? dz / d : 1;
-              this.applyHit(room, owner, target, 14, 28, 9.0, nx, nz, 0xa855f7, true, false, false, true);
+              this.applyHit(room, owner, target, 14, 28, 9.0, nx, nz, kHex, true, false, false, true);
               break;
             }
           }
@@ -8610,6 +9386,7 @@ export class GameRoomEngine {
           }
           if (z.tickTimer >= 0.45) {
             z.tickTimer = 0;
+            const jHex = resolveSkinVfxPalette('jm', owner.skinId).primaryHex;
             for (const target of room.actors) {
               if (target.playerId === z.ownerId || target.isKO) continue;
               const dx = target.x - z.x;
@@ -8620,7 +9397,7 @@ export class GameRoomEngine {
                 const nz = d > 0.05 ? dz / d : 1;
                 target.vx += nx * 7.5;
                 target.vz += nz * 7.5;
-                this.applyHit(room, owner, target, 4, 12, 3.5, nx, nz, 0xfacc15, false);
+                this.applyHit(room, owner, target, 4, 12, 3.5, nx, nz, jHex, false);
               }
             }
           }
@@ -8682,33 +9459,15 @@ export class GameRoomEngine {
 
       if (room.isTrainingMode) {
         // Infinite training until player clicks Leave
-      } else if (room.isSoloPractice && room.gameMode === 'classic') {
-        const humanActor = room.actors.find((a) => !a.isBot);
-        if (humanActor && humanActor.isKO) {
-          room.victoryDelayTimer += dt;
-          if (room.victoryDelayTimer >= 1.35) {
-            const sock = this.playerSockets.get(humanActor.playerId);
-            if (sock) {
-              const client = this.clients.get(sock);
-              if (client) {
-                client.roomCode = null;
-                client.playerId = null;
-              }
-              this.playerSockets.delete(humanActor.playerId);
-              this.send(sock, {
-                type: 'room:exited',
-                reason: 'You were defeated by the Bot.',
-              });
-            }
-            this.rooms.delete(code);
-            continue;
-          }
-        }
-      } else if (room.gameMode === 'classic' || room.gameMode === 'sudden_death') {
+      } else if (
+        room.gameMode === 'classic' ||
+        room.gameMode === 'sudden_death' ||
+        room.gameMode === 'gun_supply_havoc'
+      ) {
         const alive = room.actors.filter((a) => !a.isKO && !a.isNpcBoss);
         if (alive.length <= 1) {
           room.victoryDelayTimer += dt;
-          if (room.victoryDelayTimer >= 1.6) {
+          if (room.victoryDelayTimer >= 1.5) {
             const roundWinnerActor = alive[0] ?? null;
             let seriesWinnerId: string | null = null;
             if (roundWinnerActor) {
@@ -8719,6 +9478,12 @@ export class GameRoomEngine {
                 if (winPlayer.wins >= room.winsToWin) {
                   seriesWinnerId = winPlayer.playerId;
                 }
+              } else if (room.isSoloPractice && roundWinnerActor.playerId === 'bot-dummy') {
+                room.botWins += 1;
+                roundWinnerActor.wins = room.botWins;
+                if (room.botWins >= room.winsToWin) {
+                  seriesWinnerId = roundWinnerActor.playerId;
+                }
               }
             }
 
@@ -8727,17 +9492,14 @@ export class GameRoomEngine {
               room.roundWinnerId = seriesWinnerId;
               room.winnerId = seriesWinnerId;
               this.broadcastRoomState(room);
+              this.broadcastSnapshot(room, true, now);
             } else {
-              // Constantly rotate map for the next round; characters stay locked
-              const curMapIdx = MAPS.findIndex((m) => m.id === room.mapId);
-              const nextMap = MAPS[(curMapIdx + 1) % MAPS.length];
-              room.mapId = nextMap.id;
-              room.roundNumber += 1;
               room.roundWinnerId = roundWinnerActor?.playerId ?? null;
               room.phase = 'roundEnd';
-              room.countdown = 2.0;
+              room.countdown = 2.8;
               room.victoryDelayTimer = 0;
               this.broadcastRoomState(room);
+              this.broadcastSnapshot(room, true, now);
             }
           }
         }
@@ -8745,6 +9507,203 @@ export class GameRoomEngine {
 
       this.tickZombies(room, dt);
       this.maybeBroadcastSnapshot(room, now);
+    }
+  }
+
+  private spawnGunHavocWave(
+    room: RoomInstance,
+    waveIndex: number,
+    seed: number,
+    announceEvent = true
+  ): void {
+    const plan = getGunHavocWaveLoot(waveIndex);
+    const totalPts = plan.chestCount + plan.groundGuns.length + plan.throwables.length;
+    const pts = generateGunHavocSpawnPoints(room.mapId, room.obstacles, totalPts, seed);
+    let idx = 0;
+
+    for (let i = 0; i < plan.chestCount; i++) {
+      const pt = pts[idx++ % pts.length];
+      const rewardGunId = plan.chestGuns[i % plan.chestGuns.length];
+      const rewardItemKind = plan.throwables[i % plan.throwables.length];
+      room.supplyChests.push({
+        id: makeId('chest'),
+        x: pt.x,
+        y: pt.y + 0.42,
+        z: pt.z,
+        tier: plan.chestTier,
+        opened: false,
+        rewardGunId,
+        rewardItemKind,
+        fadeTimer: 0,
+      });
+    }
+
+    for (let i = 0; i < plan.groundGuns.length; i++) {
+      const pt = pts[idx++ % pts.length];
+      const gunId = plan.groundGuns[i];
+      const spec = getGunWeaponSpec(gunId);
+      room.gunDrops.push({
+        id: makeId('gun'),
+        gunId,
+        x: pt.x,
+        y: pt.y + 0.65,
+        z: pt.z,
+        active: true,
+        ammo: spec.maxAmmo,
+        colorHex: spec.colorHex,
+        magnetTargetId: null,
+      });
+    }
+
+    for (let i = 0; i < plan.throwables.length; i++) {
+      const pt = pts[idx++ % pts.length];
+      const kind = plan.throwables[i];
+      const y = pt.y + 0.68;
+      room.itemDrops.push({
+        id: makeId('ghitem'),
+        kind,
+        x: pt.x,
+        y,
+        z: pt.z,
+        homeX: pt.x,
+        homeY: y,
+        homeZ: pt.z,
+        active: true,
+        magnetTargetId: null,
+        respawnTimer: 0,
+        oneShot: true,
+      });
+    }
+
+    if (announceEvent) {
+      this.pushEvent(room, {
+        kind: 'supplyDropWave',
+        x: 0,
+        y: 1.5,
+        z: 0,
+        colorHex: plan.chestTier === 3 ? 0xfacc15 : plan.chestTier === 2 ? 0x10b981 : 0x38bdf8,
+        hitStopMs: 0,
+        callout: plan.callout,
+      });
+    }
+  }
+
+  private tickGunHavocBot(room: RoomInstance, bot: InternalActor, dt: number): void {
+    const foe = this.findPreferredTarget(room, bot, 42);
+    if (!foe) return;
+    const dx = foe.x - bot.x;
+    const dz = foe.z - bot.z;
+    const dist = Math.hypot(dx, dz);
+
+    // Stay inside shrinking storm ring
+    if (room.stormActive && Math.hypot(bot.x, bot.z) > Math.max(1.2, room.stormRadius * 0.82)) {
+      const rDist = Math.max(0.01, Math.hypot(bot.x, bot.z));
+      bot.moveX = -(bot.x / rDist) * 0.92;
+      bot.moveZ = -(bot.z / rDist) * 0.92;
+      bot.rotY = Math.atan2(bot.moveX, bot.moveZ);
+      if (bot.dashCooldown <= 0.02 && bot.stamina >= 16 && Math.random() < dt * 2.5) {
+        this.tryDash(room, bot, bot.moveX, bot.moveZ, bot.rotY);
+      }
+      return;
+    }
+
+    if (room.matchTime < 1.2) {
+      bot.moveX = 0;
+      bot.moveZ = 0;
+      bot.rotY = Math.atan2(dx, dz);
+      return;
+    }
+
+    const curGun = getGunWeaponSpec(bot.gunId);
+    const needsWeapon = curGun.isMelee || (bot.gunAmmo ?? 0) <= 0;
+
+    // Seek unopened chest or higher-tier gun drop when needing ammo/gun
+    if (needsWeapon || curGun.tier < 2) {
+      let bestLootX: number | null = null;
+      let bestLootZ: number | null = null;
+      let bestLootDist = 999;
+      for (const ch of room.supplyChests) {
+        if (ch.opened) continue;
+        const d = Math.hypot(ch.x - bot.x, ch.z - bot.z);
+        if (d < bestLootDist) {
+          bestLootDist = d;
+          bestLootX = ch.x;
+          bestLootZ = ch.z;
+        }
+      }
+      for (const gd of room.gunDrops) {
+        if (!gd.active) continue;
+        const gs = getGunWeaponSpec(gd.gunId);
+        if (!needsWeapon && gs.tier <= curGun.tier) continue;
+        const d = Math.hypot(gd.x - bot.x, gd.z - bot.z);
+        if (d < bestLootDist) {
+          bestLootDist = d;
+          bestLootX = gd.x;
+          bestLootZ = gd.z;
+        }
+      }
+      if (bestLootX !== null && bestLootZ !== null && (needsWeapon || bestLootDist < dist)) {
+        const ldx = bestLootX - bot.x;
+        const ldz = bestLootZ - bot.z;
+        const ld = Math.max(0.01, Math.hypot(ldx, ldz));
+        bot.moveX = (ldx / ld) * 0.92;
+        bot.moveZ = (ldz / ld) * 0.92;
+        bot.rotY = Math.atan2(bot.moveX, bot.moveZ);
+        if (ld > 5.0 && bot.dashCooldown <= 0.02 && bot.stamina >= 18 && Math.random() < dt * 2.0) {
+          this.tryDash(room, bot, bot.moveX, bot.moveZ, bot.rotY);
+        }
+        if (dist <= 3.0 && bot.cooldowns[0] <= 0.02 && Math.random() < dt * 2.5) {
+          this.tryActivateAbility(room, bot, 0, false, foe.x, foe.z);
+        }
+        return;
+      }
+    }
+
+    // Use throwables (frag / smoke / flashbang) when enemy is in medium throw range
+    if (bot.heldItem && dist >= 3.2 && dist <= 13.5 && Math.random() < dt * 1.1) {
+      this.tryUseItem(room, bot, foe.x, foe.z);
+      return;
+    }
+
+    bot.rotY = Math.atan2(dx, dz);
+
+    if (!curGun.isMelee && (bot.gunAmmo ?? 0) > 0) {
+      const idealMin = curGun.id === 'shotgun' ? 4.2 : 7.5;
+      const idealMax = curGun.id === 'shotgun' ? 9.5 : 15.5;
+      if (dist > idealMax) {
+        bot.moveX = (dx / Math.max(0.01, dist)) * 0.72;
+        bot.moveZ = (dz / Math.max(0.01, dist)) * 0.72;
+      } else if (dist < idealMin) {
+        bot.moveX = (-dx / Math.max(0.01, dist)) * 0.65;
+        bot.moveZ = (-dz / Math.max(0.01, dist)) * 0.65;
+      } else {
+        const strafe = Math.sin(room.matchTime * 1.9 + bot.slotIndex) * 0.55;
+        bot.moveX = (-dz / Math.max(0.01, dist)) * strafe;
+        bot.moveZ = (dx / Math.max(0.01, dist)) * strafe;
+      }
+      if (dist <= curGun.range * 0.95 && bot.cooldowns[0] <= 0.02 && Math.random() < dt * 3.8) {
+        this.tryActivateAbility(room, bot, 0, false, foe.x, foe.z);
+      }
+      return;
+    }
+
+    // Knife close-range duel
+    if (dist > 2.65) {
+      bot.moveX = (dx / Math.max(0.01, dist)) * 0.85;
+      bot.moveZ = (dz / Math.max(0.01, dist)) * 0.85;
+      if (dist > 6.5 && bot.dashCooldown <= 0.02 && bot.stamina >= 18 && Math.random() < dt * 1.6) {
+        this.tryDash(room, bot, bot.moveX, bot.moveZ, bot.rotY);
+      }
+    } else {
+      bot.moveX = Math.sin(room.matchTime * 1.8) * 0.3;
+      bot.moveZ = Math.cos(room.matchTime * 1.8) * 0.3;
+      if (Math.random() < dt * 2.2) {
+        if (foe.shieldActive) {
+          this.tryGrab(room, bot);
+        } else {
+          this.tryActivateAbility(room, bot, Math.random() < 0.16 ? 1 : 0, false);
+        }
+      }
     }
   }
 
@@ -8861,7 +9820,7 @@ export class GameRoomEngine {
   }
 
   private tickZombies(room: RoomInstance, dt: number): void {
-    if (room.mapId === 'meadow') {
+    if (room.mapId === 'meadow' && !isGunHavocMode(room.gameMode)) {
       const wildAlive = room.zombies.some((z) => z.faction === 'wild' && z.hp > 0);
       if (!wildAlive && room.catacombRespawnTimer > 0) {
         room.catacombRespawnTimer = Math.max(0, room.catacombRespawnTimer - dt);
@@ -9126,6 +10085,7 @@ export class GameRoomEngine {
       attackerId: attacker?.playerId,
       targetId: clone.id,
       fighterId: attacker?.fighterId ?? 'khen',
+      skinId: attacker?.skinId ?? clone.skinId,
       x: clone.x,
       y: clone.y + 1.1,
       z: clone.z,
@@ -9135,6 +10095,7 @@ export class GameRoomEngine {
     if (clone.hp <= 0) {
       room.abyssalClones = room.abyssalClones.filter((c) => c.id !== clone.id);
       const owner = room.actors.find((a) => a.playerId === clone.ownerId);
+      const cloneSkin = owner?.skinId ?? clone.skinId ?? 'ascended';
       if (owner) {
         const zeroCd = room.isTrainingMode && room.trainingConfig.zeroCooldowns && !owner.isBot;
         owner.ascendedCooldownPaused = false;
@@ -9145,11 +10106,11 @@ export class GameRoomEngine {
         attackerId: attacker?.playerId,
         targetId: clone.id,
         fighterId: 'khen',
-        skinId: 'ascended',
+        skinId: cloneSkin,
         x: clone.x,
         y: clone.y + 1.0,
         z: clone.z,
-        colorHex: 0xa855f7,
+        colorHex: resolveSkinVfxPalette('khen', cloneSkin).primaryHex,
         callout: 'ABYSSAL CLONE DESTROYED!',
       });
     }
@@ -9160,11 +10121,13 @@ export class GameRoomEngine {
     const groundY = getMapTerrainHeight(room.mapId, safe.x, safe.z);
     const supportY = getObstacleSupportY(room.mapId, safe.x, owner.y + 1.0, safe.z, 0.42, room.obstacles);
     const vy = Math.max(groundY, supportY);
+    const pPal = resolveSkinVfxPalette('prime', owner.skinId);
     room.turrets = room.turrets.filter((t) => !(t.ownerId === owner.playerId && t.kind === 'asura_volcano'));
     room.turrets.push({
       id: makeId('turret'),
       ownerId: owner.playerId,
       fighterId: 'prime',
+      skinId: owner.skinId,
       kind: 'asura_volcano',
       x: safe.x,
       y: vy,
@@ -9184,7 +10147,7 @@ export class GameRoomEngine {
       y: vy + 0.3,
       z: safe.z,
       radius: 4.8,
-      colorHex: 0xf97316,
+      colorHex: pPal.secondaryHex,
       hitStopMs: 65,
       abilitySlot: 7,
       callout: 'ASURA VOLCANO ERUPTED!',
@@ -9203,7 +10166,7 @@ export class GameRoomEngine {
           10.5,
           d > 0.05 ? (target.x - safe.x) / d : Math.sin(owner.rotY),
           d > 0.05 ? (target.z - safe.z) / d : Math.cos(owner.rotY),
-          0xf97316,
+          pPal.secondaryHex,
           true,
           false,
           true,
@@ -9212,8 +10175,8 @@ export class GameRoomEngine {
         );
       }
     }
-    this.damageAbyssalClonesInArea(room, owner, safe.x, safe.z, 4.8, 18, 0xf97316);
-    this.damageZombiesInArea(room, owner, safe.x, safe.z, 4.8, 18, 0xf97316);
+    this.damageAbyssalClonesInArea(room, owner, safe.x, safe.z, 4.8, 18, pPal.secondaryHex);
+    this.damageZombiesInArea(room, owner, safe.x, safe.z, 4.8, 18, pPal.secondaryHex);
   }
 
   private tickAscendedEntities(room: RoomInstance, dt: number): void {
@@ -9288,6 +10251,7 @@ export class GameRoomEngine {
         }
 
         if (turret.kind === 'solar_gun') {
+          const dPal = resolveSkinVfxPalette('damen', owner.skinId);
           turret.fireTimer = 1.95;
           const shotY = Math.max(owner.y + 1.35, turret.y - 0.55);
           const aim =
@@ -9314,7 +10278,7 @@ export class GameRoomEngine {
             vy: aim.dirY * speed,
             vz: aim.dirZ * speed,
             rotY: aim.rotY,
-            colorHex: owner.skinId === 'ascended' ? 0x18181b : 0xfacc15,
+            colorHex: dPal.isDarkCore ? dPal.secondaryHex : dPal.primaryHex,
             originX: turret.x,
             originY: shotY,
             originZ: turret.z,
@@ -9347,7 +10311,7 @@ export class GameRoomEngine {
             vx: Math.sin(ang) * projSpd,
             vz: Math.cos(ang) * projSpd,
             rotY: ang,
-            colorHex: 0x38bdf8,
+            colorHex: resolveSkinVfxPalette('marjohn', owner.skinId).primaryHex,
             originX: turret.x,
             originY: turret.y + 0.95,
             originZ: turret.z,
@@ -9393,7 +10357,7 @@ export class GameRoomEngine {
             vy: initVy,
             vz: dz / flightTime,
             rotY: Math.atan2(dx, dz),
-            colorHex: 0xf97316,
+            colorHex: resolveSkinVfxPalette('prime', owner.skinId).secondaryHex,
             originX: turret.x,
             originY: startY,
             originZ: turret.z,
@@ -9466,6 +10430,7 @@ export class GameRoomEngine {
           clone.actionState = 'attack';
           const dirX = dx / dist;
           const dirZ = dz / dist;
+          const kHex = resolveSkinVfxPalette('khen', owner.skinId).primaryHex;
           const calc = this.computeDynamicDamage(owner, target, 5, 4);
           this.applyHit(
             room,
@@ -9476,7 +10441,7 @@ export class GameRoomEngine {
             4.2,
             dirX,
             dirZ,
-            0xa855f7,
+            kHex,
             false,
             false,
             false,
@@ -9494,7 +10459,7 @@ export class GameRoomEngine {
             dirX,
             dirZ,
             radius: 1.9,
-            colorHex: 0xa855f7,
+            colorHex: kHex,
             abilitySlot: 7,
           });
         }
@@ -9548,6 +10513,7 @@ export class GameRoomEngine {
       const owner = room.actors.find((a) => a.playerId === spear.ownerId);
       if (!owner || owner.isKO) continue;
 
+      const jmPal = resolveSkinVfxPalette('jm', owner.skinId);
       spear.waveRadius += JM_SPEAR_PULSE_SPEED * dt;
       spear.nextWaveAt -= dt;
       if (spear.nextWaveAt <= 0) {
@@ -9564,7 +10530,7 @@ export class GameRoomEngine {
           y: spear.y + 0.25,
           z: spear.z,
           radius: 5.0,
-          colorHex: 0x38bdf8,
+          colorHex: jmPal.secondaryHex,
           abilitySlot: 7,
         });
       }
@@ -9595,7 +10561,7 @@ export class GameRoomEngine {
               4.6,
               nx,
               nz,
-              0x38bdf8,
+              jmPal.secondaryHex,
               true,
               false,
               false,
@@ -9614,7 +10580,7 @@ export class GameRoomEngine {
         const dc = Math.hypot(clone.x - spear.x, clone.z - spear.z);
         if (Math.abs(dc - spear.waveRadius) <= 1.65) {
           spear.hitThisWave.add(clone.id);
-          this.applyDamageToAbyssalClone(room, owner, clone, 10, 0x38bdf8);
+          this.applyDamageToAbyssalClone(room, owner, clone, 10, jmPal.secondaryHex);
         }
       }
       for (const zombie of [...room.zombies]) {
@@ -9627,7 +10593,7 @@ export class GameRoomEngine {
         const dz = Math.hypot(zombie.x - spear.x, zombie.z - spear.z);
         if (Math.abs(dz - spear.waveRadius) <= 1.65) {
           spear.hitThisWave.add(zombie.id);
-          this.applyDamageToZombie(room, owner, zombie, 10, 0x38bdf8);
+          this.applyDamageToZombie(room, owner, zombie, 10, jmPal.secondaryHex);
         }
       }
 
@@ -9914,6 +10880,13 @@ export class GameRoomEngine {
         dashCooldownMult: Number((a.dashCooldownMult ?? 1).toFixed(2)),
         permanentMaxHpStacks: a.permanentMaxHpStacks ?? 0,
         isNpcBoss: Boolean(a.isNpcBoss),
+        activeEmote: a.activeEmote ?? null,
+        activeEmoteStartMs: a.activeEmoteStartMs ?? 0,
+        gunId: a.gunId ?? 'knife',
+        gunAmmo: a.gunAmmo ?? 0,
+        gunMaxAmmo: a.gunMaxAmmo ?? 0,
+        flashBlindTimer: Number((a.flashBlindTimer ?? 0).toFixed(2)),
+        inSmokeCloud: Boolean(a.inSmokeCloud),
         ...(a.isDummy && a.dummyDpsTracker
           ? {
               dummyDps: a.dummyDpsTracker.currentDps,
@@ -9970,6 +10943,7 @@ export class GameRoomEngine {
         id: t.id,
         ownerId: t.ownerId,
         fighterId: t.fighterId,
+        skinId: t.skinId,
         kind: t.kind,
         x: Number(t.x.toFixed(2)),
         y: Number(t.y.toFixed(2)),
@@ -10012,6 +10986,7 @@ export class GameRoomEngine {
       abyssalClones: room.abyssalClones.map((c) => ({
         id: c.id,
         ownerId: c.ownerId,
+        skinId: c.skinId,
         name: c.name,
         hp: Math.round(c.hp),
         maxHp: c.maxHp,
@@ -10025,6 +11000,7 @@ export class GameRoomEngine {
       judgementSpears: room.judgementSpears.map((s) => ({
         id: s.id,
         ownerId: s.ownerId,
+        skinId: s.skinId,
         x: Number(s.x.toFixed(2)),
         y: Number(s.y.toFixed(2)),
         z: Number(s.z.toFixed(2)),
@@ -10071,6 +11047,27 @@ export class GameRoomEngine {
           : { ...room.templeNpc };
       })(),
       obstacles: includeObstacles ? room.obstacles.map((obs) => ({ ...obs })) : undefined,
+      supplyChests: isGunHavocMode(room.gameMode)
+        ? room.supplyChests.map((c) => ({
+            ...c,
+            x: Number(c.x.toFixed(2)),
+            y: Number(c.y.toFixed(2)),
+            z: Number(c.z.toFixed(2)),
+            fadeTimer: Number(c.fadeTimer.toFixed(2)),
+          }))
+        : undefined,
+      gunDrops: isGunHavocMode(room.gameMode)
+        ? room.gunDrops.map((g) => ({
+            ...g,
+            x: Number(g.x.toFixed(2)),
+            y: Number(g.y.toFixed(2)),
+            z: Number(g.z.toFixed(2)),
+          }))
+        : undefined,
+      nextSupplyDropIn: isGunHavocMode(room.gameMode)
+        ? Number(Math.max(0, room.nextSupplyDropAt - room.matchTime).toFixed(1))
+        : undefined,
+      supplyWave: isGunHavocMode(room.gameMode) ? room.supplyWave : undefined,
     };
   }
 

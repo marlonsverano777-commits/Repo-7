@@ -7,10 +7,12 @@ import {
   DomainExpansionState,
   FIGHTER_BY_ID,
   GameModeId,
+  GunPickupDropState,
   KothZoneState,
   MAP_BY_ID,
   MapId,
   ObstacleState,
+  SupplyChestState,
 } from '../shared/gameData.ts';
 import { projectToMinimapPercent } from '../game/combatMath.ts';
 import { shouldViewerSeeActor } from '../game/mapLogic.ts';
@@ -23,6 +25,8 @@ interface ArenaMinimapProps {
   obstacles?: ObstacleState[];
   pickups?: ArenaPickup[];
   awakeningOrbs?: AwakeningOrbState[];
+  supplyChests?: SupplyChestState[];
+  gunDrops?: GunPickupDropState[];
   kothZone?: KothZoneState | null;
   activeDomain?: DomainExpansionState | null;
   castingDomain?: DomainCastState | null;
@@ -42,6 +46,8 @@ export const ArenaMinimap: React.FC<ArenaMinimapProps> = React.memo(({
   obstacles = [],
   pickups = [],
   awakeningOrbs = [],
+  supplyChests = [],
+  gunDrops = [],
   kothZone = null,
   activeDomain = null,
   castingDomain = null,
@@ -192,6 +198,46 @@ export const ArenaMinimap: React.FC<ArenaMinimapProps> = React.memo(({
               top: `${pt.topPct}%`,
               width: compact ? 7 : 9,
               height: compact ? 7 : 9,
+            }}
+          />
+        );
+      })}
+
+      {/* Supply Chests (Gun Supply Havoc) */}
+      {supplyChests.map((ch) => {
+        if (ch.opened) return null;
+        const pt = projectToMinimapPercent(ch.x, ch.z, arenaRadius);
+        return (
+          <div
+            key={ch.id}
+            data-testid="minimap-supply-chest"
+            className="absolute -translate-x-1/2 -translate-y-1/2 bg-amber-400 border border-slate-950 rounded-[2px] z-20"
+            style={{
+              left: `${pt.leftPct}%`,
+              top: `${pt.topPct}%`,
+              width: compact ? 6 : 7,
+              height: compact ? 6 : 7,
+            }}
+          />
+        );
+      })}
+
+      {/* Ground Gun Drops (Gun Supply Havoc) */}
+      {gunDrops.map((gd) => {
+        if (!gd.active) return null;
+        const pt = projectToMinimapPercent(gd.x, gd.z, arenaRadius);
+        const colorHex = `#${gd.colorHex.toString(16).padStart(6, '0')}`;
+        return (
+          <div
+            key={gd.id}
+            data-testid="minimap-gun-drop"
+            className="absolute -translate-x-1/2 -translate-y-1/2 rounded-full border border-white z-20"
+            style={{
+              left: `${pt.leftPct}%`,
+              top: `${pt.topPct}%`,
+              width: compact ? 5 : 6,
+              height: compact ? 5 : 6,
+              backgroundColor: colorHex,
             }}
           />
         );

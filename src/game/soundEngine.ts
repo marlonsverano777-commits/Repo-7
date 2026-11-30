@@ -1,4 +1,5 @@
 import type { FighterId } from '../shared/gameData.ts';
+import type { EmoteId } from '../shared/emotes.ts';
 import { AWAKENING_CONFIG } from '../shared/awakeningConfig.ts';
 
 export type SoundKind =
@@ -64,6 +65,11 @@ class SoundEngine {
   private bgmStep = 0;
   private bgmListeners = new Set<() => void>();
   private bgmVisibilityHooked = false;
+  private cachedNoiseSampleRate = 0;
+  private snareNoiseBuffer: AudioBuffer | null = null;
+  private hatOpenNoiseBuffer: AudioBuffer | null = null;
+  private hatClosedNoiseBuffer: AudioBuffer | null = null;
+  private emoteSweepNoiseBuffer: AudioBuffer | null = null;
 
   constructor() {
     try {
@@ -264,10 +270,31 @@ class SoundEngine {
     osc.stop(t + 0.15);
   }
 
+  private ensureNoiseBuffers(ctx: AudioContext): void {
+    if (this.cachedNoiseSampleRate === ctx.sampleRate && this.snareNoiseBuffer) return;
+    this.cachedNoiseSampleRate = ctx.sampleRate;
+
+    const makeExpNoise = (durSec: number, decayRatio: number): AudioBuffer => {
+      const len = Math.max(1, Math.floor(ctx.sampleRate * durSec));
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * decayRatio));
+      }
+      return buf;
+    };
+
+    this.snareNoiseBuffer = makeExpNoise(0.075, 0.42);
+    this.hatOpenNoiseBuffer = makeExpNoise(0.09, 0.35);
+    this.hatClosedNoiseBuffer = makeExpNoise(0.032, 0.35);
+    this.emoteSweepNoiseBuffer = makeExpNoise(0.18, 0.48);
+  }
+
   private bgmSnare(t: number, level = 0.22): void {
     const ctx = this.ctx;
     const out = this.bgmMasterGain;
     if (!ctx || !out) return;
+    this.ensureNoiseBuffers(ctx);
     // Crisp body tone
     const osc = ctx.createOscillator();
     const og = ctx.createGain();
@@ -281,13 +308,9 @@ class SoundEngine {
     osc.start(t);
     osc.stop(t + 0.09);
 
-    // Filtered noise snap
-    const len = Math.max(1, Math.floor(ctx.sampleRate * 0.075));
-    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-    const data = buf.getChannelData(0);
-    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.42));
+    // Filtered noise snap using pre-allocated buffer
     const src = ctx.createBufferSource();
-    src.buffer = buf;
+    src.buffer = this.snareNoiseBuffer;
     const hp = ctx.createBiquadFilter();
     hp.type = 'highpass';
     hp.frequency.value = 1600;
@@ -305,13 +328,10 @@ class SoundEngine {
     const ctx = this.ctx;
     const out = this.bgmMasterGain;
     if (!ctx || !out) return;
+    this.ensureNoiseBuffers(ctx);
     const dur = open ? 0.09 : 0.032;
-    const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
-    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-    const data = buf.getChannelData(0);
-    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.35));
     const src = ctx.createBufferSource();
-    src.buffer = buf;
+    src.buffer = open ? this.hatOpenNoiseBuffer : this.hatClosedNoiseBuffer;
     const hp = ctx.createBiquadFilter();
     hp.type = 'highpass';
     hp.frequency.value = 6200;
@@ -1111,6 +1131,123 @@ class SoundEngine {
         osc.start(t);
         osc.stop(t + 0.26);
       });
+    }
+  }
+
+  private playNoiseBurst(t: number, buffer: AudioBuffer | null, filterFreq: number, filterType: BiquadFilterType, vol: number, dur: number): void {
+    const ctx = this.ctx;
+    if (!ctx || !buffer) return;
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    const flt = ctx.createBiquadFilter();
+    flt.type = filterType;
+    flt.frequency.setValueAtTime(filterFreq, t);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(vol * this.sfxDuckMult, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    src.connect(flt);
+    flt.connect(g);
+    g.connect(ctx.destination);
+    src.start(t);
+    src.stop(t + dur + 0.02);
+  }
+
+  private playSynthNote(t: number, freq: number, endFreq: number, dur: number, type: OscillatorType, vol: number): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t);
+    if (endFreq !== freq) {
+      osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), t + dur);
+    }
+    g.gain.setValueAtTime(vol * this.sfxDuckMult, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    osc.connect(g);
+    g.connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + dur + 0.02);
+  }
+
+  public playEmoteSfx(emoteId: EmoteId): void {
+    if (this.muted) return;
+    this.unlock();
+    const ctx = this.ctx;
+    if (!ctx) return;
+    this.ensureNoiseBuffers(ctx);
+    const now = ctx.currentTime;
+
+    switch (emoteId) {
+      case 'take_the_l': {
+        const notes = [523.25, 659.25, 783.99, 659.25, 880, 783.99];
+        notes.forEach((f, i) => {
+          this.playSynthNote(now + i * 0.11, f, f * 0.98, 0.12, 'square', 0.09);
+        });
+        break;
+      }
+      case 'point_laugh': {
+        [520, 440, 390, 350].forEach((f, i) => {
+          this.playSynthNote(now + i * 0.12, f, f * 0.72, 0.1, 'triangle', 0.16);
+        });
+        break;
+      }
+      case 'bring_it_on': {
+        this.playSynthNote(now, 210, 680, 0.24, 'sawtooth', 0.12);
+        this.playSynthNote(now + 0.18, 523.25, 523.25, 0.22, 'triangle', 0.14);
+        this.playSynthNote(now + 0.22, 783.99, 783.99, 0.24, 'triangle', 0.12);
+        break;
+      }
+      case 'slow_clap': {
+        this.playNoiseBurst(now, this.snareNoiseBuffer, 1400, 'bandpass', 0.26, 0.08);
+        this.playNoiseBurst(now + 0.44, this.snareNoiseBuffer, 1400, 'bandpass', 0.26, 0.08);
+        break;
+      }
+      case 'crybaby': {
+        [520, 440, 390, 290].forEach((f, i) => {
+          this.playSynthNote(now + i * 0.14, f, f * 0.85, 0.14, 'sine', 0.15);
+        });
+        break;
+      }
+      case 'yawn_stretch': {
+        this.playSynthNote(now + 0.05, 490, 210, 0.65, 'sine', 0.15);
+        break;
+      }
+      case 'sweep_trash': {
+        this.playNoiseBurst(now, this.emoteSweepNoiseBuffer, 950, 'bandpass', 0.22, 0.16);
+        this.playNoiseBurst(now + 0.28, this.emoteSweepNoiseBuffer, 1150, 'bandpass', 0.2, 0.16);
+        break;
+      }
+      case 'throat_slash': {
+        this.playSynthNote(now, 1480, 2920, 0.22, 'sine', 0.14);
+        this.playNoiseBurst(now + 0.02, this.snareNoiseBuffer, 3400, 'highpass', 0.18, 0.09);
+        break;
+      }
+      case 'sip_tea': {
+        this.playSynthNote(now, 784, 784, 0.26, 'sine', 0.11);
+        this.playSynthNote(now + 0.16, 1046.5, 1046.5, 0.32, 'sine', 0.1);
+        break;
+      }
+      case 'cossack_kick': {
+        const folk = [293.66, 440, 392, 440, 523.25, 440];
+        folk.forEach((f, i) => {
+          this.playSynthNote(now + i * 0.1, f, f, 0.09, 'sawtooth', 0.09);
+        });
+        break;
+      }
+      case 'double_bicep': {
+        this.playSynthNote(now, 240, 620, 0.2, 'sine', 0.11);
+        this.playNoiseBurst(now + 0.34, this.hatClosedNoiseBuffer, 2600, 'highpass', 0.24, 0.04);
+        this.playNoiseBurst(now + 0.4, this.hatClosedNoiseBuffer, 3200, 'highpass', 0.2, 0.04);
+        this.playSynthNote(now + 0.42, 1318.5, 1760, 0.24, 'triangle', 0.14);
+        break;
+      }
+      case 'boss_hover': {
+        this.playSynthNote(now, 110, 98, 0.55, 'sawtooth', 0.12);
+        this.playSynthNote(now + 0.05, 220, 220, 0.5, 'triangle', 0.11);
+        this.playSynthNote(now + 0.1, 329.63, 329.63, 0.48, 'sine', 0.1);
+        break;
+      }
     }
   }
 }

@@ -37,9 +37,11 @@ import {
   dampScalar,
   isPointInBeamCorridor,
   isPointInFanCone,
+  pickRandomMapPool,
   projectToMinimapPercent,
   reconcilePredictedPosition,
   recordFrameTime,
+  resolveArenaPoolVoteWinner,
   resolveCappedStunDuration,
   resolveMapVoteWinner,
   resolveProjectileHitRadius,
@@ -1144,6 +1146,91 @@ test('HUD layout sanitization, clamping, presets, and Guest/Account persistence 
   assert.equal(accSaved.account?.hudLayout?.customized, true);
   assert.equal(loadAccountStore(mem).accounts.hudaccount.hudLayout?.customized, true);
 });
+
+test('pickRandomMapPool and resolveArenaPoolVoteWinner pick 4 unique maps and resolve pool votes', () => {
+  const allMaps = MAPS.map((m) => m.id);
+  const pool = pickRandomMapPool(allMaps, 4, () => 0.37);
+  assert.equal(pool.length, 4);
+  assert.equal(new Set(pool).size, 4);
+  for (const id of pool) {
+    assert.ok(allMaps.includes(id));
+  }
+
+  assert.equal(
+    resolveArenaPoolVoteWinner(pool, { p1: pool[2], p2: pool[2], p3: pool[0] }),
+    pool[2]
+  );
+  // Ignores out-of-pool votes
+  const excluded = allMaps.find((m) => !pool.includes(m))!;
+  assert.equal(
+    resolveArenaPoolVoteWinner(pool, { p1: excluded, p2: pool[1] }),
+    pool[1]
+  );
+  // Tie broken cleanly inside pool
+  const tiePick = resolveArenaPoolVoteWinner(pool, { p1: pool[0], p2: pool[3] }, () => 0.99);
+  assert.equal(tiePick, pool[3]);
+});
+
+test('GameRoomEngine room:startVote enters 5-second mapVote phase with 4 random maps and transitions into countdown', () => {
+  const engine = new GameRoomEngine({ autoTick: false });
+  const nowStart = Date.now() + 100;
+  let now = nowStart;
+  let latestRoom: any = null;
+  const sock = {
+    readyState: 1,
+    send() {},
+    onServerMessage(msg: ServerMessage) {
+      if (msg.type === 'room:joined' || msg.type === 'room:state') {
+        latestRoom = msg.room;
+      }
+    },
+  };
+
+  engine.dispatchMessage(sock, {
+    type: 'room:create',
+    playerName: 'VoteTester',
+    isSoloPractice: true,
+  });
+  assert.equal(latestRoom.phase, 'lobby');
+
+  engine.dispatchMessage(sock, { type: 'room:startVote' });
+  assert.equal(latestRoom.phase, 'mapVote');
+  assert.equal(latestRoom.mapVotePool.length, 4);
+  assert.equal(new Set(latestRoom.mapVotePool).size, 4);
+  assert.equal(latestRoom.mapVoteRemaining, 5.0);
+
+  const chosenMap = latestRoom.mapVotePool[2] as MapId;
+  engine.dispatchMessage(sock, { type: 'room:voteMap', mapId: chosenMap });
+  assert.equal(latestRoom.mapId, chosenMap);
+
+  // Step 2.0s -> still in mapVote around 3.0s
+  for (let i = 0; i < 40; i++) {
+    now += 50;
+    engine.step(now);
+  }
+  assert.equal(latestRoom.phase, 'mapVote');
+  assert.ok(latestRoom.mapVoteRemaining > 2.5 && latestRoom.mapVoteRemaining < 3.5);
+
+  // Step remaining 3.1s -> transitions automatically into countdown on voted map
+  for (let i = 0; i < 62; i++) {
+    now += 50;
+    engine.step(now);
+  }
+  assert.equal(latestRoom.phase, 'countdown');
+  assert.equal(latestRoom.mapId, chosenMap);
+  engine.dispose();
+});
+
+test('All 5 fighters expose complete 6-axis radarStats in valid 1..10 range', () => {
+  for (const f of FIGHTERS) {
+    const r = f.radarStats;
+    assert.ok(r, `Missing radarStats on ${f.id}`);
+    for (const val of [r.power, r.speed, r.defense, r.range, r.mobility, r.control]) {
+      assert.ok(val >= 1 && val <= 10);
+    }
+  }
+});
+
 
 
 
